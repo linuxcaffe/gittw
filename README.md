@@ -384,7 +384,7 @@ echo 'sync|tw-sync|Git-based sync (gittw)|command' >> ~/.task/config/.tw_wrapper
 
 ### tw-web Sync button
 
-If you run [tw-web](https://github.com/linuxcaffe/WebTaskManager), the hamburger menu Sync button calls `POST /api/sync` on the Flask backend, which runs `gittw sync`. No additional configuration needed once gittw is in `$PATH`.
+If you run [tw-web](https://github.com/linuxcaffe/tw-web), the hamburger menu Sync button calls `POST /api/sync` on the Flask backend, which runs `gittw sync`. No additional configuration needed once gittw is in `$PATH`.
 
 ## Project status
 
