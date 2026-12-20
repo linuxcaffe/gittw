@@ -575,56 +575,123 @@ def find_tasks(words, task_dir):
     return set(r.stdout.split())
 
 
+HISTORY_CACHE = 'gittw-history.json'     # in .git: this station's only, never committed
+HISTORY_FORMAT = 1                       # raise it when what's kept, or how it's read, changes
+HISTORY_KEEP_EVERY = 50                  # write it again once this many more commits are shared
+
+
+class _Replay:
+    """The data files' changes, commit by commit. `files` holds every copy of each task's line, so a task gc moved
+    to the other file, or that was in both or twice in one for a while, was never removed or added again."""
+
+    def __init__(self, files=None, events=()):
+        self.files = files or {f: {} for f in DATA_FILES}
+        self.events = list(events)
+        self.shown = {e['uuid']: e['new'] for e in self.events}
+
+    def tell(self, touched, **where):
+        for u in touched:
+            new = max((l for f in DATA_FILES for l in self.files[f].get(u, ())),
+                      key=lambda l: (_field(l, 'status') in FINISHED, _stamp(l)), default=None)
+            if new != self.shown.get(u):
+                self.events.append(dict(where, uuid=u, old=self.shown.get(u), new=new))
+                self.shown[u] = new
+
+    def read(self, commits, task_dir):
+        r = git(['log', '--reverse', '--no-color', '--no-ext-diff', '--no-renames', '-p', '-U0',
+                 f'--format=%x1e%h%x1f%aI%x1f{TRAILERS}', commits, '--', *DATA_FILES],
+                task_dir=task_dir, check=False, capture=True)
+        for block in r.stdout.split('\x1e')[1:]:
+            head, _, diff = block.partition('\n')
+            commit, date, where, who = (head.split('\x1f') + [''] * 4)[:4]
+            name, gone, come = None, [], []
+            for l in diff.split('\n'):
+                if l.startswith('diff --git '):
+                    name = l.rsplit('/', 1)[-1]
+                elif l.startswith(('-[', '+[')) and name in self.files:
+                    m = UUID_RE.search(l)
+                    if m:
+                        (gone if l[0] == '-' else come).append((name, m.group(1), l[1:]))
+            for f, u, l in gone:
+                if l in self.files[f].get(u, ()):
+                    self.files[f][u].remove(l)
+            for f, u, l in come:
+                self.files[f].setdefault(u, []).append(l)
+            self.tell(dict.fromkeys(u for _, u, _ in gone + come), date=date, user=who.strip(),
+                      station=where.strip(), commit=commit)
+        return r.returncode == 0
+
+    def read_files(self, task_dir):
+        """What's in the files now, committed or not."""
+        for f in DATA_FILES:
+            self.files[f] = {}
+            for l in _read_lines(task_dir / f):
+                m = UUID_RE.search(l)
+                if m:
+                    self.files[f].setdefault(m.group(1), []).append(l)
+        self.tell(dict.fromkeys([u for f in DATA_FILES for u in self.files[f]] + list(self.shown)),
+                  date=datetime.now().astimezone().isoformat(timespec='seconds'), user=user(task_dir),
+                  station=station(task_dir), commit='')
+
+
+_EVENT = ('date', 'user', 'station', 'commit', 'uuid', 'old', 'new')
+
+
+def _load_history(path, task_dir):
+    """(commit, the replay up to it), or (None, an empty one): no cache, a damaged one, or one whose commit isn't
+    simply behind HEAD now (shared history rewritten, or a merge since, whose commits belong in between)."""
+    import json
+    said = lambda *args: git(list(args), task_dir=task_dir, check=False, capture=True)
+    try:
+        kept = json.loads(path.read_text(encoding='utf-8'))
+        at = kept['at']
+        if kept['format'] == HISTORY_FORMAT and re.fullmatch('[0-9a-f]{40,64}', at):
+            replay = _Replay({f: dict(kept['files'][f]) for f in DATA_FILES},
+                             [dict(zip(_EVENT, e, strict=True)) for e in kept['events']])
+            if said('merge-base', '--is-ancestor', at, 'HEAD').returncode == 0 and \
+                    not said('rev-list', '--merges', '-n1', f'{at}..HEAD').stdout.strip():
+                return at, replay
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None, _Replay()
+
+
+def _save_history(path, at, replay):
+    """Private, like the rest of .git, and whole or not at all. Not being able to is no trouble."""
+    import json
+    import tempfile
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=path.name, dir=path.parent)          # mode 600
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps({'format': HISTORY_FORMAT, 'at': at, 'files': replay.files,
+                                'events': [[e[k] for k in _EVENT] for e in replay.events]},
+                               ensure_ascii=False, separators=(',', ':')))
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def history_events(task_dir, uuids=None):
     """Every change to the tasks in uuids (None: all), newest first: {date, user, station, commit, uuid,
     old, new}, old and new being the task's line (None when it isn't there).
 
-    One pass over every commit of the data files, keeping every copy of each task's line: so a task gc
-    moved to the other file, or that was in both or twice in one for a while, was never removed or added
-    again."""
-    r = git(['log', '--reverse', '--no-color', '--no-ext-diff', '--no-renames', '-p', '-U0',
-             f'--format=%x1e%h%x1f%aI%x1f{TRAILERS}', '--', *DATA_FILES], task_dir=task_dir, check=False, capture=True)
-    at, shown, events = {f: {} for f in DATA_FILES}, {}, []
-
-    def current(uuid):
-        lines = [l for f in DATA_FILES for l in at[f].get(uuid, ())]
-        return max(lines, key=lambda l: (_field(l, 'status') in FINISHED, _stamp(l)), default=None)
-
-    def tell(touched, **where):
-        for u in touched:
-            new = current(u)
-            if new != shown.get(u):
-                events.append(dict(where, uuid=u, old=shown.get(u), new=new))
-                shown[u] = new
-
-    wanted = lambda l: [m.group(1) for m in [UUID_RE.search(l)] if m and (uuids is None or m.group(1) in uuids)]
-    for block in r.stdout.split('\x1e')[1:]:
-        head, _, diff = block.partition('\n')
-        commit, date, where, who = (head.split('\x1f') + [''] * 4)[:4]
-        name, gone, come = None, [], []
-        for l in diff.split('\n'):
-            if l.startswith('diff --git '):
-                name = l.rsplit('/', 1)[-1]
-            elif l.startswith('-[') and name in at:
-                gone += [(name, u, l[1:]) for u in wanted(l[1:])]
-            elif l.startswith('+[') and name in at:
-                come += [(name, u, l[1:]) for u in wanted(l[1:])]
-        for f, u, l in gone:
-            if l in at[f].get(u, ()):
-                at[f][u].remove(l)
-        for f, u, l in come:
-            at[f].setdefault(u, []).append(l)
-        tell(dict.fromkeys(u for _, u, _ in gone + come), date=date, user=who.strip(),
-             station=where.strip(), commit=commit)
-    for f in DATA_FILES:                              # what's in the files now, committed or not
-        at[f] = {}
-        for l in _read_lines(task_dir / f):
-            for u in wanted(l):
-                at[f].setdefault(u, []).append(l)
-    tell(dict.fromkeys(list(at['pending.data']) + list(at['completed.data']) + list(shown)),
-         date=datetime.now().astimezone().isoformat(timespec='seconds'), user=user(task_dir), station=station(task_dir),
-         commit='')
-    return events[::-1]
+    What's been read of the shared commits is kept in .git (HISTORY_CACHE), so only newer ones are read: s5 took
+    3 s over 7,400 commits each time. Not this station's unpushed ones, which the next sync may rebase."""
+    said = lambda *args: git(list(args), task_dir=task_dir, check=False, capture=True).stdout.strip()
+    path = Path(task_dir) / (said('rev-parse', '--git-dir') or '.git') / HISTORY_CACHE
+    at, replay = _load_history(path, task_dir)
+    shared = said('merge-base', 'HEAD', '@{u}') or said('rev-parse', '--verify', '-q', 'HEAD')
+    if shared and shared != at:
+        new = said('rev-list', '--count', f'{at}..{shared}') if at else ''
+        if not at or int(new or 0) >= HISTORY_KEEP_EVERY:
+            if replay.read(f'{at}..{shared}' if at else shared, task_dir):
+                _save_history(path, shared, replay)
+            at = shared
+    replay.read(f'{at}..HEAD' if at else 'HEAD', task_dir)
+    replay.read_files(task_dir)
+    return [e for e in reversed(replay.events) if uuids is None or e['uuid'] in uuids]
 
 
 def _split_history_args(argv):
