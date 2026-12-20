@@ -12,3 +12,10 @@ gittw.autocommit = yes
 # With gc=off in .taskrc, IDs stay put and reads never move tasks between files; finished
 # tasks move to completed.data at sync instead. no = leave gc entirely to Taskwarrior.
 gittw.gc_at_sync = yes
+
+# Who uses this station: adds "User: <name>" to its commits, for `gittw log` and `gittw history`.
+# Set it in ~/.task/local.rc, beside gittw.device, when stations belong to different people.
+# gittw.user = sam
+
+# Warn at sync when this station's clock is more than a minute off the git host's. no = never ask.
+gittw.clock_check = yes

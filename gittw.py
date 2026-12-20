@@ -220,8 +220,21 @@ def station(task_dir=None):
     return _rc_value(td / 'local.rc', 'gittw.device') or socket.gethostname().split('.')[0] or 'unknown'
 
 
+def user(task_dir=None):
+    """Who uses this station: gittw.user in local.rc (or the shared gittw.rc), '' when not set. Only a
+    name on commits: anyone can claim any name."""
+    return ' '.join(setting('user', '', task_dir).split())
+
+
 def with_station(message, task_dir=None):
-    return f'{message}\n\nStation: {station(task_dir)}'
+    """message with this station's trailers: Station:, and User: when there is one."""
+    who = user(task_dir)
+    return f'{message}\n\nStation: {station(task_dir)}' + (f'\nUser: {who}' if who else '')
+
+
+def by(who, where):
+    """'sam on s5', or whichever of the two is known."""
+    return f'{who} on {where}' if who and where else who or where
 
 
 def _commit_pending(task_dir, message=None):
@@ -423,7 +436,7 @@ def status_data(task_dir=None, fetch=False):
     ahead = behind = 0
     if ab.returncode == 0 and ab.stdout.split():
         ahead, behind = map(int, ab.stdout.split())
-    return {'station': station(td), 'uncommitted': len(dirty), 'unpushed': ahead, 'behind': behind,
+    return {'station': station(td), 'user': user(td), 'uncommitted': len(dirty), 'unpushed': ahead, 'behind': behind,
             'incoming': incoming(td), 'last_seen': last_seen(td),
             'merge_driver': merge_driver_configured(td)}
 
@@ -469,7 +482,216 @@ def cmd_status(args):
 
 
 def cmd_log(args):
-    git(['log', '--oneline', f'-{args.n}'])
+    r = git(['log', '--no-color', f'--format=%h%x1f%s%x1f{TRAILERS}', f'-{args.n}'], capture=True)
+    for l in r.stdout.splitlines():
+        h, subject, where, who = (l.split('\x1f') + [''] * 3)[:4]
+        tag = by(who.strip(), where.strip())
+        print(f"{h} {subject}" + (f"  ({tag})" if tag else ''))
+
+
+# ── one task's history ────────────────────────────────────────────────────────
+
+TRAILERS = '%(trailers:key=Station,valueonly,separator=%x2C)%x1f%(trailers:key=User,valueonly,separator=%x2C)'
+# Not told as changes: bookkeeping, and what another attribute already says.
+QUIET = ('modified', 'entry', 'uuid', 'end', 'status', 'start', 'tags', 'depends')
+
+
+def _plain(raw):
+    """A raw attribute value as text: Taskwarrior's escapes undone, a date as local time."""
+    if re.fullmatch(r'\d{9,10}', raw):
+        return datetime.fromtimestamp(int(raw)).strftime('%Y-%m-%d %H:%M').replace(' 00:00', '')
+    text = raw.replace('&open;', '[').replace('&close;', ']')
+    try:
+        import json
+        return ' '.join(json.loads(f'"{text}"', strict=False).split())
+    except ValueError:
+        return text
+
+
+def task_changes(old, new):
+    """What changed between two lines of one task (either may be None), in words."""
+    if new is None:
+        return ['removed from the data files']
+    if old == new:
+        return []
+    n, o = parse_task(new), parse_task(old) if old else {}
+    if n is None or o is None:
+        return ["changed (a line gittw can't read)"]
+    if not old:
+        return [f'added "{_plain(n.get("description", ""))}"']
+    out, was, now = [], o.get('status'), n.get('status')
+    if was != now:
+        if now in FINISHED or now == 'recurring':
+            out.append(now)
+        elif was in FINISHED:
+            out.append('reopened')
+    if n.get('start') != o.get('start') and now not in FINISHED:
+        out.append('started' if n.get('start') else 'stopped')
+    for name, sign in (('tags', '{}{}'), ('depends', '{}depends {:.8}')):
+        before, after = ([x for x in d.get(name, '').split(',') if x] for d in (o, n))
+        out += [sign.format('+', x) for x in after if x not in before]
+        out += [sign.format('-', x) for x in before if x not in after]
+    for k in sorted(set(o) | set(n)):
+        a, b = o.get(k), n.get(k)
+        if a == b or k in QUIET or k.startswith(('tags_', 'dep_')):
+            continue
+        if k.startswith('annotation_'):
+            out.append(f'annotated "{_plain(b)}"' if not a else f'annotation removed: "{_plain(a)}"' if not b
+                       else f'annotation "{_plain(a)}" → "{_plain(b)}"')
+            continue
+        q = '"' if k == 'description' else ''
+        out.append(f'{k} {q}{_plain(b)}{q}' if not a else f'{k} removed (was {_plain(a)})' if not b
+                   else f'{k} {q}{_plain(a)}{q} → {q}{_plain(b)}{q}')
+    return out
+
+
+def find_task(what, task_dir):
+    """The UUID meant by an ID, a UUID or the start of one (8+ characters); None if there's no such task."""
+    if what.isdigit() and len(what) < 8:
+        r = subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.hooks=off', 'rc.gc=off', 'rc.verbose=nothing',
+                            'rc.context=none', '_get', f'{what}.uuid'], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout.strip() or None
+    what = what.lower()
+    if not re.fullmatch(r'[0-9a-f][0-9a-f-]{7,35}', what):
+        return None
+    found = {m.group(1) for f in DATA_FILES for l in _read_lines(task_dir / f)
+             for m in [UUID_RE.search(l)] if m and m.group(1).startswith(what)}
+    if len(found) > 1:
+        sys.exit(f"gittw: {what} starts {len(found)} tasks' UUIDs; give more of it")
+    return found.pop() if found else what if len(what) == 36 else None
+
+
+def task_history(uuid, task_dir):
+    """[{date, user, station, commit, changes}], oldest first, from every commit that touched the
+    task's line, and its last line. gc moving a finished task between files isn't a change."""
+    r = git(['log', '--reverse', '--no-color', '--no-ext-diff', '-p', '-U0',
+             f'--format=%x1e%h%x1f%aI%x1f{TRAILERS}', f'-G uuid:"{uuid}"', '--', *DATA_FILES],
+            task_dir=task_dir, capture=True, check=False)
+    events, last = [], None
+
+    def tell(new, **where):
+        nonlocal last
+        changes = task_changes(last, new)
+        if changes:
+            events.append(dict(where, changes=changes))
+        last = new
+
+    for block in r.stdout.split('\x1e')[1:]:
+        head, _, diff = block.partition('\n')
+        commit, date, where, who = (head.split('\x1f') + [''] * 4)[:4]
+        lines = [l[1:] for l in diff.split('\n') if l.startswith('+[')]
+        lines = [l for l in lines if (UUID_RE.search(l) or [None, None])[1] == uuid]
+        tell(max(lines, key=_stamp) if lines else None, date=date, user=who.strip(), station=where.strip(),
+             commit=commit)
+    now = [l for f in DATA_FILES for l in _read_lines(task_dir / f) if (UUID_RE.search(l) or [None, None])[1] == uuid]
+    if now:
+        tell(max(now, key=_stamp), date=datetime.now().astimezone().isoformat(timespec='seconds'),
+             user=user(task_dir), station=station(task_dir), commit='')
+    return events, last
+
+
+def cmd_history(args):
+    task_dir = get_task_dir()
+    uuid = find_task(args.task, task_dir)
+    events, last = task_history(uuid, task_dir) if uuid else ([], None)
+    if not events:
+        sys.exit(f"gittw: no task {args.task!r} here (give an ID, a UUID, or its first 8 characters)")
+    description = _plain((parse_task(last or '') or {}).get('description', ''))
+    if args.json:
+        import json
+        print(json.dumps({'uuid': uuid, 'description': description, 'changes': events}, indent=2, ensure_ascii=False))
+        return
+    print(f"{uuid[:8]}  {description}")
+    whose = [by(e['user'], e['station']) or '?' for e in events]
+    wide = max(map(len, whose))
+    for e, w in zip(events, whose):
+        when = datetime.strptime(e['date'][:16], '%Y-%m-%dT%H:%M').strftime('%Y-%m-%d %H:%M')
+        print(f"{when}  {w:<{wide}}  {'; '.join(e['changes'])}" + ('' if e['commit'] else '  (not committed yet)'))
+
+
+# ── the clock ─────────────────────────────────────────────────────────────────
+
+CLOCK_SLACK = 60            # seconds off before gittw says so
+
+
+def remote_host(url):
+    """The internet host of a remote URL, or None (a local path, an ssh alias)."""
+    m = re.match(r'(?:https?|ssh|git)://(?:[^@/]*@)?([^:/]+)', url) or re.match(r'(?:[^@/:\\]+@)?([^:/\\]+):(?!//)', url)
+    host = m.group(1) if m else ''
+    return host if re.fullmatch(r'[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+', host) else None
+
+
+def clock_skew(host):
+    """Seconds this station's clock is ahead of host's web server (its Date: header); None if it can't
+    say within a few seconds. Git over ssh carries no time.
+
+    The path is new each time: GitHub serves / from a cache, with the cached copy's older Date. A clock
+    off by months makes the host's certificate look invalid, so then it's asked again without that
+    check: nothing is sent, and only the date is read."""
+    import http.client
+    import ssl
+    from email.utils import parsedate_to_datetime
+    for context in (None, ssl._create_unverified_context()):
+        try:
+            c = http.client.HTTPSConnection(host, timeout=3, context=context)
+            c.connect()
+            start = time.time()
+            c.request('HEAD', f'/gittw-clock-{int(start)}')
+            r = c.getresponse()
+            middle = (start + time.time()) / 2
+            c.close()
+            return middle - parsedate_to_datetime(r.getheader('Date')).timestamp() - int(r.getheader('Age') or 0)
+        except ssl.SSLError as e:
+            if 'CERTIFICATE_VERIFY_FAILED' not in str(e):
+                return None
+        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
+            return None
+    return None
+
+
+def _about(secs):
+    for unit, n in (('days', 86400), ('h', 3600), ('min', 60)):
+        if secs >= 2 * n or (n == 60 and secs >= n):
+            return f'{round(secs / n)} {unit}'
+    return f'{round(secs)} s'
+
+
+def clock_notes(task_dir, before):
+    """Warn when a clock is clearly off: where both sides changed a field, the later time wins. This
+    station's is checked against the git host's, once a day while it's right; and a commit just pulled
+    (since `before`) that is dated in the future means one of the two clocks is wrong."""
+    if not _yes(setting('clock_check', 'yes', task_dir)):
+        return []
+    q = lambda *a: git(list(a), task_dir=task_dir, check=False, capture=True).stdout.strip()
+    stamp = Path(q('rev-parse', '--absolute-git-dir')) / 'gittw-clock'
+    try:
+        right = 0 <= time.time() - float(stamp.read_text()) < 86400
+    except (OSError, ValueError):
+        right = False
+    if not right:
+        upstream = q('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
+        host = remote_host(q('remote', 'get-url', upstream.split('/', 1)[0])) if '/' in upstream else None
+        skew = clock_skew(host) if host else None
+        if skew is not None and abs(skew) > CLOCK_SLACK:
+            return [f"gittw: this station's clock is {_about(abs(skew))} {'fast' if skew > 0 else 'slow'}, by {host}'s. "
+                    f"Where two stations change the same field the later time wins, so set it right."]
+        right = skew is not None
+        if right:
+            try:
+                stamp.write_text(str(time.time()))
+            except OSError:
+                pass
+    r = q('log', f'--format=%ct%x1f{TRAILERS}', f'{before}..@{{u}}') if before else ''
+    ahead = [(int(when) - time.time(), where.strip() or 'another station')      # strip() eats \x1f: pad
+             for when, where in ((l.split('\x1f') + [''])[:2] for l in r.splitlines())]
+    secs, who = max(ahead, default=(0, ''))
+    if secs <= CLOCK_SLACK:
+        return []
+    if right:
+        return [f"gittw: {who}'s clock looks {_about(secs)} fast: a commit from it is dated that far ahead."]
+    return [f"gittw: a commit from {who} is dated {_about(secs)} ahead of this station's clock: "
+            f"one of the two clocks is wrong."]
 
 
 # Each station's own record, which a repo may stop tracking: a station keeps its copy when it does.
@@ -693,7 +915,7 @@ def cmd_sync(args):
     before = _head(task_dir)
     _pull_rebase(task_dir)
 
-    for note in after_pull(task_dir, before):
+    for note in after_pull(task_dir, before) + clock_notes(task_dir, before):
         print(note)
     write_last_seen(task_dir)
     _commit_pending(task_dir, f'gittw: {station(task_dir)} synced')
@@ -725,7 +947,7 @@ def _stamp(line):
 
 def _read_lines(path):
     try:
-        return [l for l in Path(path).read_text().splitlines() if l.strip()]
+        return [l for l in Path(path).read_text().split('\n') if l.strip()]   # splitlines() also splits on U+2028
     except OSError:
         return []
 
@@ -964,7 +1186,7 @@ def write_last_seen(task_dir):
     now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     (d / station(task_dir)).write_text(
         f"# gittw: when this station last synced (written by every gittw sync)\n"
-        f"last_sync = {now}\ngittw = {__version__}\n")
+        f"last_sync = {now}\ngittw = {__version__}\n" + (f"user = {user(task_dir)}\n" if user(task_dir) else ''))
 
 
 # ── the merge driver ──────────────────────────────────────────────────────────
@@ -1183,7 +1405,12 @@ def main():
     p_merge.add_argument('path', nargs='?', default='')
     p_merge.set_defaults(func=cmd_merge_data)
 
-    p_log = sub.add_parser('log', help='Show recent commits')
+    p_hist = sub.add_parser('history', help='Who changed a task, when and how')
+    p_hist.add_argument('task', metavar='TASK', help='an ID, a UUID, or the first 8 characters of one')
+    p_hist.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
+    p_hist.set_defaults(func=cmd_history)
+
+    p_log = sub.add_parser('log', help='Show recent commits, and who made each')
     p_log.add_argument('-n', type=int, default=10, metavar='N',
                        help='Number of commits to show (default: 10)')
     p_log.set_defaults(func=cmd_log)

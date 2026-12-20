@@ -13,6 +13,8 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   never conflict; a task changed on both sides is merged **field by field** (0.4.0)
 - Every commit names its station (`Station: s5`), `gittw status` shows what's incoming from which
   station and when each one last synced; `--json` for clients (0.3.0)
+- `gittw history TASK` tells who changed a task, when and how, from every station (0.5.0)
+- `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
 - `gittw init` — set up an existing or new `~/.task/` as a git repo, with a sane `.gitignore`
@@ -107,6 +109,28 @@ writes `~/.task/…` paths, so the file is the same on every station and a repo 
 in `.git/gittw-kept/`. New repos no longer ignore it. Two stations installing the same app no longer
 conflict (0.3.8): the manifest merges as a union (each install only adds lines, so both stations' are
 kept), and `.tw_manifest.bak`, the manifest before the last install, takes either side (`gittw-keep`).
+
+**Who** (0.5.0) — `gittw.user = sam` in a station's `local.rc` adds a `User: sam` line to its commits, beside
+`Station:`. `gittw log` then ends each line with `(sam on s5)`. It's a label, not a login: anyone can claim any
+name. Without it nothing changes.
+
+**One task's history** (0.5.0) — `gittw history 12` (an ID, a UUID, or its first 8 characters):
+
+```
+ce3d578d  fix the gutter
+2026-12-01 17:30  djp on yoga  added "fix the gutter"
+2026-12-02 09:12  sam on s5    due 2026-12-20; +roof
+2026-12-19 22:14  djp on yoga  completed
+```
+
+`task info` shows only the changes made on this station (`undo.data` isn't shared); this reads every station's
+from git, as far back as the repo goes. `--json` gives the same to clients. The times are when each change was
+committed: the same minute with the auto-commit hook, the next sync without it.
+
+**The clock** (0.5.0) — where two stations change the same field, the later time wins, so a wrong clock wins or
+loses unfairly. `gittw sync` compares this station's clock with the git host's (one small HTTPS request, once a
+day while it's right) and warns past 60 seconds; it never changes the clock, and no answer means no warning. It
+also says so when a commit it pulled is dated in the future. `gittw.clock_check = no` turns it off.
 
 **gc at sync** — with `gc=off` in `.taskrc`, Taskwarrior never renumbers IDs or moves finished tasks
 on its own; `gittw sync` runs gc once, right after pulling, when this station is current, and commits
@@ -346,7 +370,8 @@ gittw init git@github.com:u/r.git  # same, and set the remote in one step
 gittw status                        # working tree, ahead/behind, incoming by station, stations last seen
 gittw status --fetch --json         # the same, fetched first, as JSON
 gittw setup                         # configure this clone's merge driver (sync does it too)
-gittw log                           # last 10 commits
+gittw log                           # last 10 commits, and who made each
+gittw history 12                    # who changed task 12, when and how (--json for clients)
 gittw log -n 20                     # last 20 commits
 
 gittw pull                          # commit local changes, then pull --rebase
