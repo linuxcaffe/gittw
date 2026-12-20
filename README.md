@@ -15,8 +15,9 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   station and when each one last synced; `--json` for clients (0.3.0)
 - `gittw history` tells what changed, when, and who did it, from every station: recently, for one task
   (0.5.0), or for any filter (0.6.0)
-- Tasks can be marked for sharing: `group:dev` (who with) and `user:sam` (whose), by hand or by your own
-  rules, with reports: `task share`, `mine`, `others`, `unclaimed`, `review` (0.8.0; syncing a group is next)
+- **Share some tasks with other people and keep the rest private** (0.9.0): tasks in `group:dev` sync through
+  the group's own repo; `user:sam` says whose each is. By hand or by your own rules, with reports: `task share`,
+  `mine`, `others`, `unclaimed`, `review` (0.8.0)
 - `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
@@ -148,8 +149,7 @@ What it has read is kept in `.git/gittw-history.json` (0.7.0; this station's onl
 only newer commits are read each time: on a phone with 7,400 commits, 0.7 s instead of 3.8.
 
 **Groups** (0.8.0) — `group:` says who a task is shared with (one group, or none: it's private), `user:` whose
-task it is. **So far this only marks tasks: nothing is sent to anyone yet.** Syncing a group through its own repo
-is the next step. By hand:
+task it is. On its own this only marks a task; it's sent once this station is in the group (below). By hand:
 
 ```bash
 task 42 modify group:dev              # share it; nobody's yet
@@ -182,6 +182,38 @@ logged tasks are left for you to mark.
 | `task unclaimed` | shared, with no `user:` yet |
 | `task review` | shared and `+review` |
 | `gittw unshared` | what your rules match and no group has (`--json` for clients) |
+
+**Syncing a group** (0.9.0) — a group is a small private git repo that holds only its tasks, never your `~/.task`.
+Everyone in it has their own station, and says who they are: `gittw.user = sam` in `~/.task/local.rc`.
+
+```bash
+gittw group create dev git@github.com:you/dev-tasks.git   # whoever starts it, with an empty private repo
+gittw group join dev git@github.com:you/dev-tasks.git     # everyone else, once the git host lets them in
+gittw sync                                                # your own stations, then each group
+gittw group                                               # the groups, and who synced when
+gittw group leave dev                                     # stop on this station; the tasks stay
+```
+
+`create` and `join` list the tasks they'd send and ask first (`--yes` doesn't). After that, every open task
+you put in the group goes at the next sync, and `sync` says how many are newly shared.
+
+| | |
+|---|---|
+| What travels | description, status, project, tags, priority, annotations, `user`, start, due, scheduled, until, and dependencies on tasks also in the group |
+| What stays yours | `wait`, every other attribute, and dependencies on private tasks. They survive others' changes |
+| What's never sent | tasks tagged `+private`, and recurring templates (their instances go, as plain tasks) |
+| Two people change one task | merged field by field, as between your own stations |
+| You take a task out (`modify group:`) | it stays yours, with the others' last changes; their copy becomes a deleted task, so nothing they added is lost |
+| A task vanishes here (an old backup) | it comes back from the group: only `group:` or `+private` takes one out |
+
+- **Taking a task out doesn't erase it:** the group repo's git history keeps what was sent.
+- **Names are labels, not logins:** whoever can push to the repo can change any task in it, under any name. The git
+  host decides who that is. Commits to the group carry your `gittw.user` and station, not your email address.
+- `gittw history` names the person who made a change, not the station that received it.
+- No hook runs on tasks that arrive from a group.
+- A hook that allows one active task at a time (`stop-started`) stops the others' too: don't use it with groups.
+- The group's copy here is in `~/.task/.git/gittw-groups/`. A station can be in groups without a repo of its own
+  anywhere else: `gittw init`, then `join`.
 
 **The clock** (0.5.0) — where two stations change the same field, the later time wins, so a wrong clock wins or
 loses unfairly. `gittw sync` compares this station's clock with the git host's (one small HTTPS request, once a
@@ -431,6 +463,7 @@ gittw log                           # last 10 commits, and who made each
 gittw history                       # the last 20 changes to any task, and who made them
 gittw history 12                    # everything that happened to task 12 (--json for clients)
 gittw history project:home -n 50    # the last 50 changes to the tasks a filter matches; --by NAME for one person
+gittw group                         # your groups; create, join and leave NAME (above)
 gittw unshared                      # open tasks a group rule matches and no group has (--json for clients)
 gittw log -n 20                     # last 20 commits
 
@@ -489,7 +522,6 @@ If you run [tw-web](https://github.com/linuxcaffe/tw-web), the hamburger menu Sy
 
 Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync` wrapper and tw-web `/api/sync` endpoint are implemented. The following are not yet implemented:
 
-- Syncing a group's tasks to its own repo (`gittw group create` / `join`); `group:` only marks them so far
 - Conflict resolution guidance for a rebase conflict in a file other than the task data
 
 ## Further reading
@@ -504,4 +536,4 @@ Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync
 - Language: Python 3
 - Requires: Git, Python 3.6+
 - Platforms: Linux, Android (Termux)
-- Version: 0.8.0
+- Version: 0.9.0

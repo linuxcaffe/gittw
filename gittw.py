@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.8.0'
+__version__ = '0.9.0'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -227,10 +227,11 @@ def user(task_dir=None):
     return ' '.join(setting('user', '', task_dir).split())
 
 
-def with_station(message, task_dir=None):
-    """message with this station's trailers: Station:, and User: when there is one."""
-    who = user(task_dir)
-    return f'{message}\n\nStation: {station(task_dir)}' + (f'\nUser: {who}' if who else '')
+def with_station(message, task_dir=None, trailers=None):
+    """message with its trailers: Station:, and User: when there is one. This station's, or (station, user)
+    of who made the change when it came from a group."""
+    where, who = trailers or (station(task_dir), user(task_dir))
+    return f'{message}\n\nStation: {where}' + (f'\nUser: {who}' if who else '')
 
 
 def by(who, where):
@@ -238,7 +239,7 @@ def by(who, where):
     return f'{who} on {where}' if who and where else who or where
 
 
-def _commit_pending(task_dir, message=None):
+def _commit_pending(task_dir, message=None, trailers=None):
     """Stage and commit any pending changes. Returns True if a commit was made."""
     result = subprocess.run(
         ['git', '-C', str(task_dir), 'status', '--porcelain'],
@@ -251,7 +252,8 @@ def _commit_pending(task_dir, message=None):
         now = datetime.now().strftime('%Y-%m-%d %H:%M')
         message = f'gittw: {now} ({n} file{"s" if n != 1 else ""} changed)'
     subprocess.run(['git', '-C', str(task_dir), 'add', '-A'], check=True)
-    r = subprocess.run(['git', '-C', str(task_dir), 'commit', '-q', '-m', with_station(message, task_dir)],
+    r = subprocess.run(['git', '-C', str(task_dir), 'commit', '-q', '-m',
+                        with_station(message, task_dir, trailers)],
                        capture_output=True, text=True)
     if r.returncode:
         err = (r.stderr or r.stdout).strip()
@@ -1068,20 +1070,34 @@ def cmd_sync(args):
     else:
         print("Working tree clean.")
 
-    print("Pulling...")
+    # A station that only shares groups needs no repo of its own elsewhere
+    alone = (task_dir / '.git' / GROUPS_DIR).is_dir() and not git(['remote'], task_dir=task_dir, capture=True).stdout.strip()
     before = _head(task_dir)
-    _pull_rebase(task_dir)
+    if not alone:
+        print("Pulling...")
+        _pull_rebase(task_dir)
 
     for note in after_pull(task_dir, before) + clock_notes(task_dir, before):
         print(note)
     write_last_seen(task_dir)
     _commit_pending(task_dir, f'gittw: {station(task_dir)} synced')
 
-    print("Pushing...")
-    r = _push(task_dir)
-    if r:
-        print((r.stderr or r.stdout).strip(), file=sys.stderr)
-        sys.exit(r.returncode)
+    def push():
+        r = None if alone else _push(task_dir)
+        if r:
+            print((r.stderr or r.stdout).strip(), file=sys.stderr)
+            sys.exit(r.returncode)
+
+    if not alone:
+        print("Pushing...")
+    push()                      # before the groups: what was taken out of one must reach this user's other stations first
+    changed, failed = sync_groups(task_dir)
+    if changed:
+        push()
+    if failed:
+        print(f"{'This station is' if alone else 'Your own stations are'} up to date; "
+              f"not synced: group {', '.join(failed)}.", file=sys.stderr)
+        sys.exit(1)
 
     print("Sync complete.")
 
@@ -1584,6 +1600,629 @@ def cmd_unshared(args):
     return 0
 
 
+# ── sharing a group's tasks ───────────────────────────────────────────────────
+#
+# A group is a small git repo holding only its tasks: pending.data, completed.data, group.rc, .stations/.
+# This station's copy is a bare clone inside ~/.task's own .git (never tracked, never checked out), and
+# beside it <name>.base.json: what this station and the group last agreed on, the common ancestor of the
+# next merge. It's saved last, so a sync stopped anywhere is simply done again.
+
+GROUPS_DIR = 'gittw-groups'
+GROUP_REF = 'refs/remotes/origin/main'
+GROUP_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
+FULL_UUID_RE = re.compile(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+# What travels. Not `wait` (it would hide the task from everyone), nor any other attribute: those stay on
+# the station. `start` does: the others see what's being worked on.
+GROUP_DATES = ('entry', 'modified', 'start', 'end', 'due', 'scheduled', 'until')
+GROUP_FIELDS = GROUP_DATES + ('uuid', 'description', 'status', 'project', 'priority', 'tags', 'depends', 'user', 'group')
+
+
+class GroupError(Exception):
+    """This group can't be synced; the others, and the station's own repo, can."""
+
+
+def _travels(key):
+    return key in GROUP_FIELDS or key.startswith(('tags_', 'dep_', 'annotation_'))
+
+
+def _list(attrs, name):
+    return [x for x in attrs.get(name, '').split(',') if x]
+
+
+def _set_list(attrs, name, items):
+    """tags or depends, as Taskwarrior writes them: the list, and one attribute per entry."""
+    prefix = dict(LISTS)[name]
+    for k in [k for k in attrs if k == name or k.startswith(prefix)]:
+        del attrs[k]
+    if items:
+        attrs[name] = ','.join(items)
+        attrs.update({prefix + x: 'x' for x in items})
+
+
+def _same(a, b):
+    """Nothing but `modified` differs (it also moves when a field that doesn't travel changes)."""
+    strip = lambda d: {k: v for k, v in d.items() if k != 'modified' and v}
+    return strip(a) == strip(b)
+
+
+def _later(a, b):
+    stamp = lambda d: int(d.get('modified') or d.get('entry') or 0)
+    return a if stamp(a) >= stamp(b) else b
+
+
+def _merge_attrs(base, ours, theirs):
+    """(attrs, [fields both changed]) of a task with a common ancestor."""
+    m = merge_task(write_task(base), write_task(ours), write_task(theirs))
+    return (parse_task(m[0]), m[1]) if m else (_later(ours, theirs), [])
+
+
+def _in_group(attrs, group):
+    """Shared with this group: labelled so, not +private, and not a recurring template (its instances
+    are shared as plain tasks, so only the station that holds the template makes them)."""
+    return attrs.get('group') == group and 'private' not in _list(attrs, 'tags') and attrs.get('status') != 'recurring'
+
+
+def _group_task(line):
+    """A task line from a group's repo as attributes, or None unless every part that would go into this
+    station's data is something Taskwarrior can read: one bad date there stops every `task` command."""
+    t = parse_task(line)
+    if not t or not FULL_UUID_RE.fullmatch(t.get('uuid', '')) or not t.get('description', '').strip() \
+            or t.get('status') not in ('pending', 'completed', 'deleted') or not t.get('entry'):
+        return None
+    if any(not re.fullmatch(r'\d{1,10}', t[k]) for k in GROUP_DATES if k in t):
+        return None
+    if any(k.startswith('annotation_') and not re.fullmatch(r'annotation_\d{1,10}', k) for k in t):
+        return None
+    if not all(FULL_UUID_RE.fullmatch(d) for d in _list(t, 'depends')) or re.search(r'\s', t.get('tags', '')):
+        return None
+    for name, prefix in LISTS:                        # the entries follow the list, whatever the line says
+        _set_list(t, name, _list(t, name))
+    return t
+
+
+def _groups_dir(task_dir):
+    r = git(['rev-parse', '--git-dir'], task_dir=task_dir, check=False, capture=True)
+    if r.returncode:
+        raise GroupError(f"{task_dir} isn't a git repo yet; run gittw init first")
+    return task_dir / r.stdout.strip() / GROUPS_DIR
+
+
+def joined_groups(task_dir):
+    """The groups this station is in, by name."""
+    try:
+        return sorted(p.name[:-4] for p in _groups_dir(task_dir).glob('*.git') if p.is_dir())
+    except GroupError:
+        return []
+
+
+class _LocalTasks:
+    """The station's own data files, held with the lock Taskwarrior takes, so neither writes over the other."""
+
+    def __init__(self, task_dir):
+        self.paths = [Path(task_dir) / f for f in DATA_FILES]
+
+    def __enter__(self):
+        import fcntl
+        self.files = []
+        for p in self.paths:
+            f = open(p, 'r+' if p.exists() else 'w+', encoding='utf-8', errors='surrogateescape', newline='\n')
+            self.files.append(f)
+            fcntl.lockf(f, fcntl.LOCK_EX)
+        self.lines = [[l for l in f.read().split('\n') if l.strip()] for f in self.files]
+        return self
+
+    def change(self, changes):
+        """changes: {uuid: attrs or None → new attrs, or None for no change}. A task keeps its place, so
+        IDs stay put; a new one goes last. Returns the uuids that changed."""
+        at = {}
+        for i, lines in enumerate(self.lines):
+            for n, l in enumerate(lines):
+                m = UUID_RE.search(l)
+                if m:
+                    at.setdefault(m.group(1), (i, n))
+        done, gone = [], []
+        for u, change in changes.items():
+            place = at.get(u)
+            old = parse_task(self.lines[place[0]][place[1]]) if place else None
+            if place and old is None:
+                continue
+            new = change(old)
+            if new is None or new == old:
+                continue
+            done.append(u)
+            open_ = new.get('status') not in FINISHED
+            if place and not (place[0] == 1 and open_):
+                self.lines[place[0]][place[1]] = write_task(new)
+            else:                                     # new here, or reopened: out of completed.data
+                if place:
+                    gone.append(place)
+                self.lines[0 if open_ else 1].append(write_task(new))
+        for i, n in sorted(gone, reverse=True):
+            del self.lines[i][n]
+        if done:
+            for f, lines in zip(self.files, self.lines):
+                f.seek(0)
+                f.write(''.join(l + '\n' for l in lines))
+                f.truncate()
+                f.flush()
+                os.fsync(f.fileno())
+        return done
+
+    def __exit__(self, *exc):
+        for f in self.files:
+            f.close()
+
+
+class Group:
+    def __init__(self, name, task_dir):
+        self.name, self.task_dir = name, Path(task_dir)
+        self.root = _groups_dir(self.task_dir)
+        self.repo = self.root / f'{name}.git'
+        self.base_file = self.root / f'{name}.base.json'
+        self.me = re.sub(r'[^\w.@-]', '_', f'{user(task_dir)}@{station(task_dir)}')
+
+    # ── its repo ──
+    def git(self, *args, stdin=None, env=None):
+        """git in the group's repo. Commits carry the gittw names, never git's configured email address:
+        the other members don't need it."""
+        who = user(self.task_dir)
+        mail = re.sub(r'[^\w.@-]', '_', f'{who}@{station(self.task_dir)}') + '.gittw.invalid'
+        names = {f'GIT_{r}_{k}': v for r in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', who), ('EMAIL', mail))}
+        return subprocess.run(['git', '--git-dir', str(self.repo), *args], capture_output=True, text=True,
+                              encoding='utf-8', errors='surrogateescape', input=stdin if stdin is not None else '',
+                              env={**os.environ, **names, **(env or {})})
+
+    def out(self, *args, **kw):
+        r = self.git(*args, **kw)
+        if r.returncode:
+            raise GroupError(f'git {args[0]} failed: {(r.stderr or r.stdout).strip()[-400:]}')
+        return r.stdout.strip()
+
+    def network(self, *args):
+        return _network_retry(lambda: self.git(*args))
+
+    def fetch(self):
+        r = self.network('fetch', '-q', '--no-tags', 'origin', f'+refs/heads/main:{GROUP_REF}')
+        if r.returncode:
+            raise GroupError(f"can't fetch: {(r.stderr or r.stdout).strip()[-400:]}")
+        return self.out('rev-parse', GROUP_REF)
+
+    def init(self, remote):
+        self.root.mkdir(exist_ok=True)
+        subprocess.run(['git', 'init', '-q', '--bare', str(self.repo)], check=True, capture_output=True)
+        self.out('remote', 'add', '--', 'origin', remote)
+
+    def show(self, rev, path):
+        r = self.git('show', f'{rev}:{path}')
+        return r.stdout if r.returncode == 0 else ''
+
+    def tasks(self, rev):
+        """({uuid: attrs}, [lines this gittw can't use: kept as they are])"""
+        good, odd = {}, []
+        for f in DATA_FILES:
+            for l in self.show(rev, f).split('\n'):
+                if l.strip():
+                    t = _group_task(l)
+                    if t and t['uuid'] not in good:
+                        good[t['uuid']] = dict(t, group=self.name)
+                    else:
+                        odd.append(l)
+        return good, odd
+
+    def stations(self, rev):
+        """{user@station: last sync}"""
+        names = self.git('ls-tree', '--name-only', rev, '.stations/').stdout.split('\n')
+        out = {}
+        for n in filter(None, names):
+            m = re.search(r'^last_sync = (\S+)$', self.show(rev, n), re.M)
+            out[n.split('/', 1)[1]] = m.group(1) if m else ''
+        return out
+
+    def commit(self, parent, files, message):
+        """A commit on top of parent with these files replaced, in no working tree. Returns its id."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='gittw-') as tmp:
+            env = {'GIT_INDEX_FILE': os.path.join(tmp, 'index')}
+            if parent:
+                self.out('read-tree', parent, env=env)
+            for path, text in files.items():
+                blob = self.out('hash-object', '-w', '--stdin', stdin=text)
+                self.out('update-index', '--add', '--cacheinfo', f'100644,{blob},{path}', env=env)
+            tree = self.out('write-tree', env=env)
+        return self.out('commit-tree', tree, *(['-p', parent] if parent else []),
+                        stdin=with_station(message, self.task_dir) + '\n')
+
+    def push(self, commit):
+        return self.network('push', '-q', 'origin', f'{commit}:refs/heads/main')
+
+    def station_file(self):
+        now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        return {f'.stations/{self.me}': f'last_sync = {now}\ngittw = {__version__}\nuser = {user(self.task_dir)}\n'}
+
+    # ── what was last agreed ──
+    def base(self):
+        import json
+        if not self.base_file.exists():
+            return None, {}
+        try:
+            kept = json.loads(self.base_file.read_text(encoding='utf-8'))
+            return kept['at'], {u: parse_task(l) for u, l in kept['tasks'].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise GroupError(f"{self.base_file} can't be read ({e}); gittw group leave {self.name}, then join again")
+
+    def save_base(self, at, tasks):
+        import json
+        tmp = self.base_file.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'at': at, 'tasks': {u: write_task(t) for u, t in tasks.items()}}), encoding='utf-8')
+        os.replace(tmp, self.base_file)
+
+    # ── the station's tasks, as the group sees them ──
+    def local(self):
+        """({uuid: attrs} of every task here, {uuid} of lines gittw can't read)"""
+        tasks, unreadable = {}, set()
+        for f in DATA_FILES:
+            for l in _read_lines(self.task_dir / f):
+                m = UUID_RE.search(l)
+                if m and m.group(1) not in tasks:
+                    t = parse_task(l)
+                    if t:
+                        tasks[m.group(1)] = t
+                    else:
+                        unreadable.add(m.group(1))
+        return tasks, unreadable
+
+    def project(self, t, here, base=None):
+        """What of t the group gets: the fields that travel, dependencies only on tasks it also has. Fields
+        a newer gittw added to the group's copy are passed on as they were."""
+        out = {k: v for k, v in (base or {}).items() if not _travels(k)}
+        out.update({k: v for k, v in t.items() if _travels(k)})
+        out['group'] = self.name
+        if out.get('status') == 'waiting':
+            out['status'] = 'pending'
+        known = _list(base or {}, 'depends')
+        _set_list(out, 'depends', [d for d in _list(t, 'depends')
+                                   if (_in_group(here[d], self.name) if d in here else d in known)])
+        _set_list(out, 'tags', _list(t, 'tags'))
+        return out
+
+    def fold(self, t, want, here):
+        """t with the group's fields as in want, and its own (wait, UDAs, private dependencies) kept."""
+        mine = [d for d in _list(t, 'depends') if d not in _list(self.project(t, here, want), 'depends')]
+        out = {k: v for k, v in t.items() if not _travels(k)}
+        out.update({k: v for k, v in want.items() if _travels(k)})
+        _set_list(out, 'depends', _list(want, 'depends') + [d for d in mine if d not in _list(want, 'depends')])
+        if want['status'] == 'pending' and t.get('status') == 'waiting':
+            out['status'] = 'waiting'
+        if want['status'] in FINISHED:
+            out.pop('start', None)
+        out['modified'] = _later(t, want).get('modified', '')
+        return out
+
+    # ── sync ──
+    def merge(self, base, theirs, here, unreadable):
+        """Three ways, task by task: what was agreed, what's here, what the group has."""
+        p = dict(merged={}, take=set(), left=set(), unshared={}, held=set(), new=[], changed=[], notes=[])
+        mine = {u: t for u, t in here.items() if _in_group(t, self.name)}
+        for u in dict.fromkeys([*theirs, *mine, *base]):
+            b, t = base.get(u), theirs.get(u)
+            if u in unreadable:
+                if t:
+                    p['merged'][u] = t
+                    p['held'].add(u)
+                continue
+            if u in mine:
+                o = self.project(mine[u], here, b or t)
+                if not t:
+                    if b:
+                        p['left'].add(u)              # taken out of the group by someone else
+                    elif _group_task(write_task(o)):
+                        p['merged'][u] = o
+                        p['new'].append(u)
+                    else:
+                        p['notes'].append(f"task {u[:8]} has a value the group's other stations couldn't read; not sent")
+                    continue
+                if _same(o, t) or (b and _same(o, b)):
+                    m = t
+                elif b and _same(t, b):
+                    m = o
+                elif b:
+                    m, clashes = _merge_attrs(b, o, t)
+                    side = 'this station' if _later(o, t) is o else 'the group'
+                    p['notes'].append('task ' + _merge_note(u, clashes, side))
+                else:
+                    m = _later(o, t)
+                if m is not t and not _group_task(write_task(m)):
+                    p['notes'].append(f"task {u[:8]} has a value the group's other stations couldn't read; not sent")
+                    p['merged'][u] = t
+                    p['held'].add(u)
+                    continue
+                p['merged'][u] = m
+                if not _same(m, t):
+                    p['changed'].append(u)
+                if not _same(m, o):
+                    p['take'].add(u)
+            elif u in here and b:                     # taken out of the group here
+                if t:
+                    p['unshared'][u] = None if _same(t, b) else _merge_attrs(b, self.project(here[u], here, b), t)[0]
+            elif u in here and t:
+                p['merged'][u] = t
+                if here[u].get('status') in FINISHED:     # it left the group once, and is back
+                    p['take'].add(u)
+                else:
+                    p['held'].add(u)
+                    p['notes'].append(f"task {u[:8]} is in the group, but yours is private; the two are kept apart")
+            elif t:
+                p['merged'][u] = t
+                if not (b and t['status'] in FINISHED):   # finished and purged here: it needn't come back
+                    p['take'].add(u)
+        return p
+
+    def sync(self):
+        """Returns (lines to print, whether this station's tasks changed)."""
+        import fcntl
+        with open(self.root / f'{self.name}.lock', 'w') as lock:
+            try:
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise GroupError('another gittw is syncing it now')
+            return self._sync()
+
+    def _sync(self):
+        at, base = self.base()
+        tip = self.fetch()
+        for _ in range(5):
+            if at and self.git('merge-base', '--is-ancestor', at, tip).returncode:
+                raise GroupError("its history was rewritten since this station last synced, so gittw can't tell what "
+                                 f"changed; ask who runs it, then gittw group leave {self.name} and join again")
+            theirs, odd = self.tasks(tip)
+            here, unreadable = self.local()
+            p = self.merge(base, theirs, here, unreadable)
+            files, parts = {}, [f'{len(p[k])} {w}' for k, w in (('new', 'new'), ('changed', 'changed'),
+                                                               ('unshared', 'taken out')) if p[k]]
+            if parts:
+                order = sorted(p['merged'].values(), key=lambda t: (int(t['entry']), t['uuid']))
+                for f in DATA_FILES:
+                    lines = [write_task(t) for t in order if (t['status'] in FINISHED) == (f == DATA_FILES[1])]
+                    files[f] = ''.join(l + '\n' for l in lines)
+                files[DATA_FILES[0]] += ''.join(l + '\n' for l in odd)
+            seen = self.stations(tip).get(self.me)
+            if not files and seen and seen[:10] == datetime.now(timezone.utc).strftime('%Y-%m-%d'):
+                new = tip
+                break
+            new = self.commit(tip, {**files, **self.station_file()},
+                              f"gittw: {self.me}: {', '.join(parts) or 'synced'}")
+            r = self.push(new)
+            if r.returncode == 0:
+                break
+            was, tip = tip, self.fetch()
+            if tip == was:
+                raise GroupError(f"can't push: {(r.stderr or r.stdout).strip()[-400:]}")
+        else:
+            raise GroupError('others keep changing it; try again')
+        changed = self.take(p, here, at, tip)
+        self.save_base(new, {u: t for u, t in p['merged'].items() if u not in p['held']})
+        return self.told(p, here, theirs, len(odd)), changed
+
+    def take(self, p, here, at, tip):
+        """Write the others' changes into this station's files: one commit per person who made them, in their
+        name, so gittw history says who did what."""
+        def received(u):
+            want, sent = p['merged'][u], here.get(u)
+            def change(now):
+                if now is None:
+                    return {k: v for k, v in want.items() if _travels(k)}
+                if not _in_group(now, self.name) and now.get('status') not in FINISHED:
+                    return None                       # made private since: the next sync takes it out
+                w = want
+                if sent and now != sent and _in_group(now, self.name):      # edited while this sync ran
+                    w = _merge_attrs(self.project(sent, here), self.project(now, here), want)[0]
+                return self.fold(now, w, here)
+            return change
+
+        def left(now):
+            if now is None or not _in_group(now, self.name):
+                return None
+            new = {k: v for k, v in now.items() if k != 'group'}
+            if now.get('status') not in FINISHED:
+                stamp = str(int(time.time()))
+                new.update(status='deleted', end=stamp, modified=stamp)
+                new.pop('start', None)
+            return new
+
+        def unshared(want):
+            def change(now):
+                if now is None:
+                    return None
+                new = self.fold(now, want, here)
+                new.pop('group', None)
+                if now.get('group') and now['group'] != self.name:
+                    new['group'] = now['group']
+                return new
+            return change
+
+        changes = {u: received(u) for u in p['take']}
+        changes.update({u: left for u in p['left']})
+        changes.update({u: unshared(w) for u, w in p['unshared'].items() if w})
+        if not changes:
+            return False
+        _commit_pending(self.task_dir, 'gittw: before taking group changes')
+        by_author, authors = {}, self.authors(at, tip)
+        for u, c in changes.items():
+            by_author.setdefault(authors.get(u, ('', '')), {})[u] = c
+        changed = False
+        for (who, where), some in by_author.items():
+            with _LocalTasks(self.task_dir) as data:
+                done = data.change(some)
+            if done:
+                changed = True
+                n = len(done)
+                _commit_pending(self.task_dir, f"group {self.name}: {n} task{'s' if n != 1 else ''}"
+                                + (f' from {who}' if who else ''), trailers=(where, who) if who or where else None)
+        return changed
+
+    def authors(self, at, tip):
+        """{uuid: (user, station)} who last touched each task between two commits."""
+        out = {}
+        text = self.git('log', '--reverse', '--no-color', '--no-ext-diff', '--no-renames', '-p', '-U0',
+                        f'--format=%x1e{TRAILERS}', f'{at}..{tip}' if at else tip, '--', *DATA_FILES).stdout
+        for block in text.split('\x1e')[1:]:
+            head, _, diff = block.partition('\n')
+            where, _, who = head.partition('\x1f')
+            for l in diff.split('\n'):
+                m = UUID_RE.search(l) if l.startswith(('+[', '-[')) else None
+                if m:
+                    out[m.group(1)] = (who.strip(), where.strip())
+        return out
+
+    def told(self, p, here, theirs, odd):
+        title = lambda u: f'{u[:8]} {_plain((here.get(u) or theirs.get(u) or {}).get("description", ""))[:60]}'
+        n = lambda us: f"{len(us)} task{'s' if len(us) != 1 else ''}"
+        parts = []
+        if p['new']:
+            parts.append(f"{n(p['new'])} newly shared")
+        if p['changed']:
+            parts.append(f"{len(p['changed'])} sent")
+        if p['take']:
+            parts.append(f"{len(p['take'])} received")
+        if p['unshared']:
+            parts.append(f"{n(p['unshared'])} taken out (others' copies are deleted at their next sync; "
+                         f"the group's git history still has them)")
+        out = [f"Group {self.name}: {', '.join(parts) or 'nothing new'}"] if parts or not p['left'] else []
+        if p['left']:
+            out.append(f"Group {self.name}: {n(p['left'])} no longer shared with you, so deleted here: "
+                       + '; '.join(title(u) for u in sorted(p['left']))
+                       + '. To keep one: task UUID modify status:pending')
+        for u in p['new'] + p['changed']:
+            if any(d in here and here[d].get('status') not in FINISHED and not _in_group(here[d], self.name)
+                   for d in _list(here[u], 'depends')):
+                out.append(f'gittw: {title(u)}: depends on a task outside the group; the others won\'t see that')
+        out += [f'gittw: {x}' for x in p['notes']]
+        if odd:
+            out.append(f"gittw: {odd} task line{'s' if odd != 1 else ''} in group {self.name} can't be read here; left as "
+                       f"{'they are' if odd != 1 else 'it is'} (is this gittw older than the others'?)")
+        return out
+
+
+def sync_groups(task_dir):
+    """Every group this station is in. Returns (whether tasks here changed, the groups that failed)."""
+    changed, failed = False, []
+    for name in joined_groups(task_dir):
+        try:
+            lines, new = Group(name, task_dir).sync()
+            changed |= new
+            for l in lines:
+                print(l)
+        except GroupError as e:
+            failed.append(name)
+            print(f'gittw: group {name} not synced: {e}', file=sys.stderr)
+    return changed, failed
+
+
+def _confirm_sharing(group, remote, theirs, yes):
+    """Say what joining will send, and ask. Publishing can't be taken back: git keeps its history."""
+    here, _ = group.local()
+    going = [t for u, t in here.items() if _in_group(t, group.name) and u not in theirs]
+    if theirs:
+        print(f"Group {group.name} has {len(theirs)} task{'s' if len(theirs) != 1 else ''}; they'll be added here.")
+    print(f"{len(going) or 'None'} of your tasks {'is' if len(going) == 1 else 'are'} in group:{group.name}"
+          + (f' and will be sent to {remote}:' if going else '.'))
+    for t in going[:15]:
+        print(f"  {t.get('project', '-'):<14} {_plain(t['description'])[:80]}")
+    if len(going) > 15:
+        print(f'  … and {len(going) - 15} more')
+    print('Anyone who can read that repo can read them, annotations included, and git keeps its history. '
+          "Make sure it's private.")
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        raise GroupError('not asked, so nothing was sent: run it in a terminal, or add --yes')
+    if input('Go ahead? [y/N] ').strip().lower() not in ('y', 'yes'):
+        raise GroupError('nothing was sent')
+
+
+def cmd_group(args):
+    task_dir = get_task_dir()
+    try:
+        if args.group_cmd in ('create', 'join'):
+            _group_start(task_dir, args)
+        elif args.group_cmd == 'leave':
+            g = Group(args.name, task_dir)
+            if not g.repo.is_dir():
+                raise GroupError(f"this station isn't in group {args.name}")
+            shutil.rmtree(g.repo)
+            g.base_file.unlink(missing_ok=True)
+            print(f'Left group {args.name}: this station no longer syncs it. The tasks stay here, and stay in the group.')
+        else:
+            _group_list(task_dir)
+    except GroupError as e:
+        print(f'gittw: {e}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def _group_start(task_dir, args):
+    name, remote = args.name, args.remote
+    if not GROUP_NAME_RE.fullmatch(name):
+        raise GroupError(f"'{name}' can't be a group's name: letters, digits, - and _")
+    if not user(task_dir):
+        raise GroupError('say who you are first: gittw.user = yourname, in ~/.task/local.rc')
+    if os.path.isdir(remote):
+        remote = os.path.abspath(remote)
+    g = Group(name, task_dir)
+    if g.repo.exists():
+        raise GroupError(f'this station is already in group {name}')
+    g.init(remote)
+    try:
+        r = g.network('ls-remote', 'origin')
+        if r.returncode:
+            raise GroupError(f"can't reach {remote}: {(r.stderr or r.stdout).strip()[-400:]}")
+        if args.group_cmd == 'create':
+            if r.stdout.strip():
+                raise GroupError(f'{remote} already has something in it; create needs an empty repo '
+                                 f'(for a group that exists: gittw group join {name} {remote})')
+            _confirm_sharing(g, remote, {}, args.yes)
+            rc = (f'# group.rc: written by the group\'s creator. gittw reads the keys it knows; Taskwarrior never sees it.\n'
+                  f'group.name = {name}\ngroup.master = {user(task_dir)}\n')
+            first = g.commit(None, {'group.rc': rc, **{f: '' for f in DATA_FILES}}, f'gittw: group {name} created')
+            r = g.push(first)
+            if r.returncode:
+                raise GroupError(f"can't push to {remote}: {(r.stderr or r.stdout).strip()[-400:]}")
+        else:
+            if not re.search(r'\srefs/heads/main$', r.stdout, re.M):
+                raise GroupError(f'{remote} has no group in it yet (gittw group create {name} {remote})')
+            tip = g.fetch()
+            m = re.search(r'^group\.name\s*=\s*(\S+)', g.show(tip, 'group.rc'), re.M)
+            if not m or m.group(1) != name:
+                raise GroupError(f"{remote} holds group {m.group(1)}, not {name}" if m else f"{remote} isn't a gittw group")
+            _confirm_sharing(g, remote, g.tasks(tip)[0], args.yes)
+    except BaseException:
+        shutil.rmtree(g.repo, ignore_errors=True)
+        raise
+    lines, _ = g.sync()
+    for l in lines:
+        print(l)
+    print(f"This station is in group {name}; gittw sync keeps it in step.")
+    if args.group_cmd == 'create':
+        print(f'The others, once they can reach the repo: gittw group join {name} {remote}')
+
+
+def _group_list(task_dir):
+    names = joined_groups(task_dir)
+    count = Counter(_field(l, 'group') for l in _read_lines(task_dir / DATA_FILES[0])
+                    if _field(l, 'status') not in FINISHED)
+    for name in names:
+        g = Group(name, task_dir)
+        print(f"{name}: {count.get(name, 0)} open task{'s' if count.get(name, 0) != 1 else ''}; "
+              f"{g.git('remote', 'get-url', 'origin').stdout.strip()}")
+        for who, when in sorted(g.stations(GROUP_REF).items()):
+            print(f"  {who}{' (this one)' if who == g.me else ''} synced {_ago(when)}")
+    for name in sorted(set(count) - {''} - set(names)):
+        print(f"{name}: {count[name]} open task{'s' if count[name] != 1 else ''}; this station isn't in it "
+              f"(gittw group join {name} REMOTE)")
+    if not names and not any(count):
+        print('No groups yet. Start one with an empty private repo: gittw group create NAME REMOTE')
+
+
 def cmd_remote(args):
     task_dir = get_task_dir()
     if args.remote_cmd == 'add':
@@ -1665,6 +2304,16 @@ def main():
     p_uns = sub.add_parser('unshared', help='Open tasks a group.<name>.auto rule matches and no group has')
     p_uns.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     p_uns.set_defaults(func=cmd_unshared)
+
+    p_group = sub.add_parser('group', help='Share the tasks in a group: create, join, leave; alone, list them')
+    p_group.set_defaults(func=cmd_group)
+    group_sub = p_group.add_subparsers(dest='group_cmd')
+    for verb, what in (('create', 'Start a group in an empty private repo'), ('join', 'Join a group someone started')):
+        g_new = group_sub.add_parser(verb, help=what)
+        g_new.add_argument('name')
+        g_new.add_argument('remote', help="its repo, e.g. git@github.com:user/dev-tasks.git")
+        g_new.add_argument('--yes', action='store_true', help="don't ask before sending tasks")
+    group_sub.add_parser('leave', help="Stop syncing a group on this station (its tasks stay)").add_argument('name')
 
     p_remote = sub.add_parser('remote', help='Manage remotes')
     remote_sub = p_remote.add_subparsers(dest='remote_cmd', required=True)

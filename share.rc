@@ -2,7 +2,8 @@
 # Installed to ~/.task/config/share.rc and included from included.rc (Taskwarrior reads it).
 # Which new tasks get a group by themselves: group.<name>.auto in gittw.rc.
 
-# group: who a task is shared with (one group, or none: private). user: whose task it is.
+# group: who a task is shared with (one group, or none: private); sent by gittw sync once this station
+# is in that group (gittw group). user: whose task it is.
 uda.group.type = string
 uda.group.label = Group
 uda.user.type = string
