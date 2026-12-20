@@ -117,7 +117,7 @@ def test_the_same_task_changed_on_both_keeps_the_later(stations):
     assert 'changed on both sides' in (b.path / '.git' / 'gittw-merge.log').read_text()
 
 
-def test_completed_on_one_edited_later_on_the_other_is_not_in_both_files(stations):
+def test_completed_on_one_edited_later_on_the_other_stays_completed_with_the_edit(stations):
     a, b = stations
     a.task('1', 'done')
     a.gittw('sync')                                   # gc at sync moves it to completed.data
@@ -131,7 +131,7 @@ def test_completed_on_one_edited_later_on_the_other_is_not_in_both_files(station
         pending, completed = set(st.uuids_in('pending.data')), set(st.uuids_in('completed.data'))
         assert not pending & completed, f'{st.name}: a task in both files'
         [t] = st.tasks()
-        assert t['status'] == 'pending' and 'later' in t.get('tags', []), 'the later edit wins'
+        assert t['status'] == 'completed' and 'later' in t.get('tags', []), 'finished stays finished, the edit is kept'
 
 
 def test_gc_runs_at_sync_on_a_station_with_gc_off(stations):

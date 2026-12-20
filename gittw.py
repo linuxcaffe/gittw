@@ -607,13 +607,23 @@ def _pull_rebase_once(task_dir, quiet=True):
     sys.exit(r.returncode)
 
 
+def _head(task_dir):
+    return git(['rev-parse', '-q', '--verify', 'HEAD'], task_dir=task_dir, check=False, capture=True).stdout.strip()
+
+
 def cmd_pull(args):
     task_dir = get_task_dir()
     _refuse_if_rebase_stopped(task_dir)
     committed = _commit_pending(task_dir)
     if committed:
         print("Committed local changes before pull.")
+    before = _head(task_dir)
     _pull_rebase(task_dir, quiet=False)
+    notes = settle_across_files(task_dir, before)     # now: a later sync no longer knows the ancestor
+    for note in notes:
+        print(note)
+    if notes:
+        _commit_pending(task_dir, 'gittw: after pull (tasks changed on both sides)')
 
 
 def cmd_push(args):
@@ -680,9 +690,10 @@ def cmd_sync(args):
         print("Working tree clean.")
 
     print("Pulling...")
+    before = _head(task_dir)
     _pull_rebase(task_dir)
 
-    for note in after_pull(task_dir):
+    for note in after_pull(task_dir, before):
         print(note)
     write_last_seen(task_dir)
     _commit_pending(task_dir, f'gittw: {station(task_dir)} synced')
@@ -721,6 +732,148 @@ def _read_lines(path):
 
 def _write_lines(path, lines):
     Path(path).write_text(''.join(l + '\n' for l in lines))
+
+
+# ── one task, changed on both sides ───────────────────────────────────────────
+
+ATTR_RE = re.compile(r'([^\s:"\[\]]+):"((?:[^"\\]|\\.)*)"')
+FINISHED = ('completed', 'deleted')
+# Lists Taskwarrior writes twice: the list itself, and one attribute per entry.
+LISTS = (('tags', 'tags_'), ('depends', 'dep_'))
+# Fields that only make sense together: (trigger, members). Both sides changed a trigger field: all the
+# members come from the later side. `edate` (time-defaults) is computed from the others.
+UNITS = ((('status', 'end'),) * 2,
+         (('recur', 'mask', 'imask', 'r', 'type', 'rtype', 'ranchor', 'rlimit'),) * 2,
+         (('edate',), ('due', 'due_duration', 'scheduled', 'sched_duration', 'duration', 'edate')))
+
+
+def parse_task(line):
+    """{attribute: raw value} of a task line, its escapes untouched; None unless putting it back
+    together gives exactly the same line."""
+    pairs = ATTR_RE.findall(line)
+    if not pairs or '[' + ' '.join(f'{k}:"{v}"' for k, v in pairs) + ']' != line:
+        return None
+    attrs = dict(pairs)
+    return attrs if len(attrs) == len(pairs) else None
+
+
+def write_task(attrs):
+    """The line Taskwarrior writes: attributes in name order, empty ones left out."""
+    return '[' + ' '.join(f'{k}:"{attrs[k]}"' for k in sorted(attrs) if attrs[k]) + ']'
+
+
+def merge_task(base, ours, theirs):
+    """One task both sides changed since base, merged field by field. Returns (line, [fields both
+    changed differently, taken from the later side]), or None if a line can't be parsed.
+
+    A field one side changed takes that change. Tags and dependencies merge by entry. A task one side
+    finished stays finished, whatever the other edited, unless both changed its status."""
+    b, o, t = parse_task(base), parse_task(ours), parse_task(theirs)
+    if b is None or o is None or t is None:
+        return None
+    late = o if _stamp(ours) >= _stamp(theirs) else t
+    out, clashes, done = {}, [], {'modified'}
+
+    def put(k, v):
+        if v:
+            out[k] = v
+
+    put('modified', late.get('modified'))
+    for name, prefix in LISTS:
+        B, O, T = ([x for x in d.get(name, '').split(',') if x] for d in (b, o, t))
+        items = [x for x in O if x in T or x not in B] + [x for x in T if x not in B and x not in O]
+        each = {k for d in (b, o, t) for k in d if k.startswith(prefix)}
+        done |= each | {name}
+        put(name, ','.join(items))
+        if each:
+            out.update({prefix + x: 'x' for x in items})
+
+    # waiting is only pending with a date ahead: against finishing the task it isn't a change
+    ended = [d for d in (o, t) if d.get('status') in FINISHED]
+    if len(ended) == 1 and b.get('status') not in FINISHED:
+        put('status', ended[0]['status'])
+        put('end', ended[0].get('end'))
+        done |= {'status', 'end'}
+
+    changed = lambda d, fields: any(d.get(k) != b.get(k) for k in fields)
+    for trigger, members in UNITS:
+        if done.isdisjoint(members) and changed(o, trigger) and changed(t, trigger) \
+                and any(o.get(k) != t.get(k) for k in trigger):
+            clashes += [k for k in members if o.get(k) != t.get(k)]
+            for k in members:
+                put(k, late.get(k))
+            done |= set(members)
+
+    for k in (set(b) | set(o) | set(t)) - done:
+        bv, ov, tv = b.get(k), o.get(k), t.get(k)
+        if ov == tv or tv == bv:
+            put(k, ov)
+        elif ov == bv:
+            put(k, tv)
+        else:
+            put(k, late.get(k))
+            clashes.append(k)
+    if out.get('status') in FINISHED:
+        out.pop('start', None)                        # as `task done` does
+    return write_task(out), sorted(clashes)
+
+
+def _merge_note(uuid, clashes, side):
+    kept = f"; kept the later ({side}) {', '.join(clashes)}" if clashes else ''
+    return f"{uuid[:8]}: changed on both sides; merged by field{kept}"
+
+
+def _tasks_at(task_dir, rev):
+    """{uuid: (file, line)} in one commit; a task in both files there is left out."""
+    out, twice = {}, set()
+    for name in DATA_FILES:
+        text = git(['show', f'{rev}:{name}'], task_dir=task_dir, check=False, capture=True)
+        for l in (text.stdout.splitlines() if text.returncode == 0 else []):
+            m = UUID_RE.search(l)
+            if m:
+                if m.group(1) in out:
+                    twice.add(m.group(1))
+                out[m.group(1)] = (name, l)
+    return {u: v for u, v in out.items() if u not in twice}
+
+
+def settle_across_files(task_dir, before):
+    """Merge the tasks both sides changed while they sat in different files (one station finished a
+    task and gc moved it to completed.data, the other edited it in pending.data). The merge driver sees
+    one file at a time, so it never had all three versions; git does: `before` (this station's last
+    commit before the pull), the upstream, and their common ancestor. Returns notes."""
+    q = lambda *a: git(list(a), task_dir=task_dir, check=False, capture=True).stdout.strip()
+    upstream = q('rev-parse', '-q', '--verify', '@{u}')
+    ancestor = q('merge-base', before, upstream) if before and upstream else ''
+    if not ancestor or ancestor in (before, upstream):
+        return []                                     # only one side had anything new
+    base, here, there = (_tasks_at(task_dir, rev) for rev in (ancestor, before, upstream))
+    merged, notes = {}, []
+    for u, (name, line) in base.items():
+        if u not in here or u not in there or here[u][0] == there[u][0] == name \
+                or line in (here[u][1], there[u][1]):
+            continue
+        m = merge_task(line, there[u][1], here[u][1])
+        if m:
+            merged[u] = m[0]
+            side = 'theirs' if _stamp(there[u][1]) >= _stamp(here[u][1]) else 'this station'
+            notes.append('gittw: task ' + _merge_note(u, m[1], side))
+    if not merged:
+        return []
+    uuid_of = lambda l: (UUID_RE.search(l) or [None, None])[1]
+    for name in DATA_FILES:
+        old, new, todo = _read_lines(task_dir / name), [], dict(merged)
+        mine = lambda l: (_field(l, 'status') in FINISHED) == (name == 'completed.data')
+        for l in old:
+            u = uuid_of(l)
+            if u not in merged:
+                new.append(l)
+            elif u in todo and mine(merged[u]):
+                new.append(todo.pop(u))               # in its place, so IDs stay put
+        new += [l for l in todo.values() if mine(l)]
+        if new != old:
+            _write_lines(task_dir / name, new)
+    return notes
 
 
 def dedupe_across_files(task_dir):
@@ -795,8 +948,9 @@ def events_after_pull(task_dir):
     return []
 
 
-def after_pull(task_dir):
-    notes = dedupe_across_files(task_dir)
+def after_pull(task_dir, before=None):
+    notes = settle_across_files(task_dir, before)
+    notes += dedupe_across_files(task_dir)
     notes += events_after_pull(task_dir)
     notes += gc_at_sync(task_dir)
     notes += recurrence_report(task_dir)
@@ -818,9 +972,10 @@ def write_last_seen(task_dir):
 def merge_data(base, ours, theirs):
     """Three-way merge of Taskwarrior data lines by task UUID. Returns (lines, notes).
 
-    A task only one side changed takes that side; both changed it: the later `modified` wins
-    (last write wins per task, as taskd sync did); removed on one side and changed on the
-    other: the change is kept (nothing is lost silently). Ours' order first, then tasks new on
+    A task only one side changed takes that side; both changed it: merged field by field
+    (merge_task), the later `modified` winning a field both changed, or the whole task when there's no
+    common ancestor or a line can't be parsed; removed on one side and changed on the other: the
+    change is kept (nothing is lost silently). Ours' order first, then tasks new on
     their side, so IDs on the ours side stay put."""
     def index(lines):
         out = {}
@@ -842,7 +997,13 @@ def merge_data(base, ours, theirs):
             pick = oo
         elif oo and to:
             pick = oo if _stamp(oo) >= _stamp(to) else to
-            notes.append(f"{u[:8]}: changed on both sides; kept the later ({'ours' if pick is oo else 'theirs'})")
+            side = 'ours' if pick is oo else 'theirs'
+            m = merge_task(bo, oo, to) if bo else None
+            if m:
+                pick = m[0]
+                notes.append(_merge_note(u, m[1], side))
+            else:
+                notes.append(f"{u[:8]}: changed on both sides; kept the later ({side})")
         else:
             pick = oo or to
             notes.append(f"{u[:8]}: removed on one side, changed on the other; kept the change")

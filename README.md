@@ -10,7 +10,7 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
 - `gittw sync` — commit local changes, pull (rebase), push in one command
 - **Several stations** (a laptop, a phone) can both change tasks between syncs: a merge driver merges
   `pending.data` and `completed.data` **by task UUID**, so two new tasks, or edits to different tasks,
-  never conflict; a task changed on both sides keeps the later change (0.3.0)
+  never conflict; a task changed on both sides is merged **field by field** (0.4.0)
 - Every commit names its station (`Station: s5`), `gittw status` shows what's incoming from which
   station and when each one last synced; `--json` for clients (0.3.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
@@ -49,11 +49,25 @@ git merge driver for `pending.data` and `completed.data` (named in the tracked `
 configured per clone by `gittw setup`, or by the first `gittw sync`). It merges three ways, task by task:
 
 - a task only one side changed takes that change; new tasks from both sides are kept;
-- a task both sides changed keeps the copy with the later `modified` (last write wins, as taskd did);
+- a task both sides changed is merged field by field (0.4.0, below);
 - removed on one side and changed on the other: the change is kept, so nothing is lost silently;
 - this side's order first, then the other side's new tasks, so IDs here stay put.
 
-Each decision goes to `.git/gittw-merge.log`. After the pull, `sync` drops a task found in both
+**One task, changed on both sides** (0.4.0; before, the later copy won whole and the other side's changes
+were dropped). You move the due date on the laptop, add a note on the phone: both are kept.
+
+- A field only one side changed takes that change. Tags, dependencies and annotations merge entry by entry.
+- A field both changed keeps the value from the side with the later `modified`.
+- **Finished stays finished:** a task done or deleted on one station and edited on the other, even later, stays
+  done or deleted, with the edit kept. (Before, a later edit brought it back.) If both changed its status, the
+  later side wins.
+- Fields that only make sense together come from one side when both changed them: `status` and `end`; the
+  recurrence fields (`r`, `type`, `ranchor`, …); the dates `edate` is computed from.
+- With no common ancestor, or a line gittw can't parse, the later copy wins whole, as before.
+
+Each decision goes to `.git/gittw-merge.log`, naming the fields where the later side won. After the pull,
+`sync` and `pull` do the same for a task the two sides hold in different files (finished and moved to
+`completed.data` on one, edited in `pending.data` on the other). `sync` then drops any task still in both
 `pending.data` and `completed.data` (keeping the newer copy) and **reports** a recurring template that
 ended up with two pending instances (two stations each made one): which to keep is yours to decide.
 
