@@ -545,13 +545,18 @@ def task_changes(old, new):
     return out
 
 
+def _task_read(task_dir, *args):
+    """Run a read-only `task` helper. The helper comes first, so a word such as `delete` after it is only
+    ever part of the filter; our settings come last, so nothing typed can override them."""
+    return subprocess.run(['task', *args, f'rc.data.location={task_dir}', 'rc.hooks=off', 'rc.gc=off',
+                           'rc.verbose=nothing', 'rc.context=none'], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+
+
 def find_task(what, task_dir):
     """The UUID meant by an ID, a UUID or the start of one (8+ characters); None if there's no such task."""
     if what.isdigit() and len(what) < 8:
-        r = subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.hooks=off', 'rc.gc=off', 'rc.verbose=nothing',
-                            'rc.context=none', '_get', f'{what}.uuid'], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL)
-        return r.stdout.strip() or None
+        return _task_read(task_dir, '_get', f'{what}.uuid').stdout.strip() or None
     what = what.lower()
     if not re.fullmatch(r'[0-9a-f][0-9a-f-]{7,35}', what):
         return None
@@ -562,52 +567,125 @@ def find_task(what, task_dir):
     return found.pop() if found else what if len(what) == 36 else None
 
 
-def task_history(uuid, task_dir):
-    """[{date, user, station, commit, changes}], oldest first, from every commit that touched the
-    task's line, and its last line. gc moving a finished task between files isn't a change."""
-    r = git(['log', '--reverse', '--no-color', '--no-ext-diff', '-p', '-U0',
-             f'--format=%x1e%h%x1f%aI%x1f{TRAILERS}', f'-G uuid:"{uuid}"', '--', *DATA_FILES],
-            task_dir=task_dir, capture=True, check=False)
-    events, last = [], None
+def find_tasks(words, task_dir):
+    """The UUIDs of the tasks a Taskwarrior filter matches now, finished ones too."""
+    r = _task_read(task_dir, '_uuids', *words)
+    if r.returncode:
+        sys.exit(f"gittw: task can't use that filter: {(r.stderr or r.stdout).strip()}")
+    return set(r.stdout.split())
 
-    def tell(new, **where):
-        nonlocal last
-        changes = task_changes(last, new)
-        if changes:
-            events.append(dict(where, changes=changes))
-        last = new
 
+def history_events(task_dir, uuids=None):
+    """Every change to the tasks in uuids (None: all), newest first: {date, user, station, commit, uuid,
+    old, new}, old and new being the task's line (None when it isn't there).
+
+    One pass over every commit of the data files, keeping every copy of each task's line: so a task gc
+    moved to the other file, or that was in both or twice in one for a while, was never removed or added
+    again."""
+    r = git(['log', '--reverse', '--no-color', '--no-ext-diff', '--no-renames', '-p', '-U0',
+             f'--format=%x1e%h%x1f%aI%x1f{TRAILERS}', '--', *DATA_FILES], task_dir=task_dir, check=False, capture=True)
+    at, shown, events = {f: {} for f in DATA_FILES}, {}, []
+
+    def current(uuid):
+        lines = [l for f in DATA_FILES for l in at[f].get(uuid, ())]
+        return max(lines, key=lambda l: (_field(l, 'status') in FINISHED, _stamp(l)), default=None)
+
+    def tell(touched, **where):
+        for u in touched:
+            new = current(u)
+            if new != shown.get(u):
+                events.append(dict(where, uuid=u, old=shown.get(u), new=new))
+                shown[u] = new
+
+    wanted = lambda l: [m.group(1) for m in [UUID_RE.search(l)] if m and (uuids is None or m.group(1) in uuids)]
     for block in r.stdout.split('\x1e')[1:]:
         head, _, diff = block.partition('\n')
         commit, date, where, who = (head.split('\x1f') + [''] * 4)[:4]
-        lines = [l[1:] for l in diff.split('\n') if l.startswith('+[')]
-        lines = [l for l in lines if (UUID_RE.search(l) or [None, None])[1] == uuid]
-        tell(max(lines, key=_stamp) if lines else None, date=date, user=who.strip(), station=where.strip(),
-             commit=commit)
-    now = [l for f in DATA_FILES for l in _read_lines(task_dir / f) if (UUID_RE.search(l) or [None, None])[1] == uuid]
-    if now:
-        tell(max(now, key=_stamp), date=datetime.now().astimezone().isoformat(timespec='seconds'),
-             user=user(task_dir), station=station(task_dir), commit='')
-    return events, last
+        name, gone, come = None, [], []
+        for l in diff.split('\n'):
+            if l.startswith('diff --git '):
+                name = l.rsplit('/', 1)[-1]
+            elif l.startswith('-[') and name in at:
+                gone += [(name, u, l[1:]) for u in wanted(l[1:])]
+            elif l.startswith('+[') and name in at:
+                come += [(name, u, l[1:]) for u in wanted(l[1:])]
+        for f, u, l in gone:
+            if l in at[f].get(u, ()):
+                at[f][u].remove(l)
+        for f, u, l in come:
+            at[f].setdefault(u, []).append(l)
+        tell(dict.fromkeys(u for _, u, _ in gone + come), date=date, user=who.strip(),
+             station=where.strip(), commit=commit)
+    for f in DATA_FILES:                              # what's in the files now, committed or not
+        at[f] = {}
+        for l in _read_lines(task_dir / f):
+            for u in wanted(l):
+                at[f].setdefault(u, []).append(l)
+    tell(dict.fromkeys(list(at['pending.data']) + list(at['completed.data']) + list(shown)),
+         date=datetime.now().astimezone().isoformat(timespec='seconds'), user=user(task_dir), station=station(task_dir),
+         commit='')
+    return events[::-1]
+
+
+def _split_history_args(argv):
+    """gittw's own options, and the rest in its order: a filter's `-tag` isn't an option."""
+    options, words, rest = [], [], list(argv)
+    while rest:
+        a = rest.pop(0)
+        if a in ('--json', '-h', '--help') or re.fullmatch(r'-n\d+|--by=.*', a):
+            options.append(a)
+        elif (a == '-n' and rest and rest[0].isdigit()) or (a == '--by' and rest):
+            options += [a, rest.pop(0)]
+        elif a != '--':
+            words.append(a)
+    return options + ['--'] + words
 
 
 def cmd_history(args):
+    import json
     task_dir = get_task_dir()
-    uuid = find_task(args.task, task_dir)
-    events, last = task_history(uuid, task_dir) if uuid else ([], None)
-    if not events:
-        sys.exit(f"gittw: no task {args.task!r} here (give an ID, a UUID, or its first 8 characters)")
-    description = _plain((parse_task(last or '') or {}).get('description', ''))
+    words = args.filter
+    one = find_task(words[0], task_dir) if len(words) == 1 else None
+    uuids = {one} if one else find_tasks(words, task_dir) if words else None
+    if uuids is not None and not uuids:
+        sys.exit(f"gittw: no task matches {' '.join(words)!r} (give an ID, a UUID, its first 8 characters, or a filter)")
+    limit = args.n if args.n is not None else None if one else 20
+    events, description = [], lambda l: _plain((parse_task(l or '') or {}).get('description', ''))
+    found = history_events(task_dir, uuids)
+    if one and not found:
+        sys.exit(f"gittw: no task {words[0]!r} here")
+    title = description(found[0]['new'] or found[0]['old']) if one else ''
+    for e in found:
+        if limit is not None and len(events) >= limit:
+            break
+        if args.by and args.by.lower() not in (e['user'].lower(), e['station'].lower()):
+            continue
+        old, new = e.pop('old'), e.pop('new')
+        changes = task_changes(old, new)
+        if changes:
+            if not one:                               # the description has its own column
+                changes = ['added'] if not old and parse_task(new) else changes
+                e['description'] = description(new or old)
+            else:
+                e.pop('uuid')
+            events.append(dict(e, changes=changes))
+    events.reverse()
     if args.json:
-        import json
-        print(json.dumps({'uuid': uuid, 'description': description, 'changes': events}, indent=2, ensure_ascii=False))
+        print(json.dumps(dict({'uuid': one, 'description': title} if one else {}, changes=events), indent=2,
+                         ensure_ascii=False))
         return
-    print(f"{uuid[:8]}  {description}")
+    if not events:
+        sys.exit(f"gittw: no changes by {args.by!r}" if args.by else "gittw: no changes yet")
+    if one:
+        print(f"{one[:8]}  {title}")
     whose = [by(e['user'], e['station']) or '?' for e in events]
-    wide = max(map(len, whose))
-    for e, w in zip(events, whose):
+    names = ['' if one else e['description'] if len(e['description']) <= 40 else e['description'][:39] + '…'
+             for e in events]
+    wide, long = max(map(len, whose)), max(map(len, names))
+    for e, w, d in zip(events, whose, names):
         when = datetime.strptime(e['date'][:16], '%Y-%m-%dT%H:%M').strftime('%Y-%m-%d %H:%M')
-        print(f"{when}  {w:<{wide}}  {'; '.join(e['changes'])}" + ('' if e['commit'] else '  (not committed yet)'))
+        print(f"{when}  {w:<{wide}}  " + ('' if one else f"{e['uuid'][:8]}  {d:<{long}}  ") + '; '.join(e['changes'])
+              + ('' if e['commit'] else '  (not committed yet)'))
 
 
 # ── the clock ─────────────────────────────────────────────────────────────────
@@ -1405,8 +1483,14 @@ def main():
     p_merge.add_argument('path', nargs='?', default='')
     p_merge.set_defaults(func=cmd_merge_data)
 
-    p_hist = sub.add_parser('history', help='Who changed a task, when and how')
-    p_hist.add_argument('task', metavar='TASK', help='an ID, a UUID, or the first 8 characters of one')
+    p_hist = sub.add_parser('history', help='What changed, when, and who did it',
+                            usage='gittw history [-n N] [--by NAME] [--json] [ID | UUID | FILTER...]',
+                            description='With nothing: recent changes to any task, newest last. An ID, a UUID or its '
+                            'first 8 characters: everything that happened to that task. Any other Taskwarrior filter: '
+                            'recent changes to the tasks that match it now (the active context is ignored).')
+    p_hist.add_argument('filter', nargs='*', help=argparse.SUPPRESS)
+    p_hist.add_argument('-n', type=int, metavar='N', help='the last N changes (default: 20; all, for one task)')
+    p_hist.add_argument('--by', metavar='NAME', help='only those made by this user or station')
     p_hist.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     p_hist.set_defaults(func=cmd_history)
 
@@ -1448,7 +1532,10 @@ def main():
     remote_sub.add_parser('show')
     p_remote.set_defaults(func=cmd_remote)
 
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ['history']:
+        argv = argv[:1] + _split_history_args(argv[1:])
+    args = parser.parse_args(argv)
     sys.exit(args.func(args) or 0)
 
 

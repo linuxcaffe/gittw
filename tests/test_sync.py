@@ -59,6 +59,10 @@ class Station:
 
 @pytest.fixture
 def stations(tmp_path):
+    return make_stations(tmp_path)
+
+
+def make_stations(tmp_path):
     rc = tmp_path / 'taskrc'
     rc.write_text('hooks=off\nconfirmation=no\ngc=off\nverbose=nothing\n')
     env = dict(os.environ, TASKRC=str(rc), HOME=str(tmp_path),

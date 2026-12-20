@@ -104,7 +104,7 @@ def test_history_takes_an_id_or_the_start_of_a_uuid(stations):
 @pytest.mark.parametrize('what', ['99', 'deadbeef', 'nonsense', '../x', '1.*', '--foo'])
 def test_history_of_nothing_says_so(stations, what):
     r = stations[0].gittw('history', '--', what, ok=False)
-    assert r.returncode == 1 and 'no task' in r.stderr and 'Traceback' not in r.stderr
+    assert r.returncode == 1 and ('no task' in r.stderr or "can't use that filter" in r.stderr) and 'Traceback' not in r.stderr
 
 
 def test_history_follows_undeletes_and_dependencies(stations):

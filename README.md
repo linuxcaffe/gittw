@@ -13,7 +13,8 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   never conflict; a task changed on both sides is merged **field by field** (0.4.0)
 - Every commit names its station (`Station: s5`), `gittw status` shows what's incoming from which
   station and when each one last synced; `--json` for clients (0.3.0)
-- `gittw history TASK` tells who changed a task, when and how, from every station (0.5.0)
+- `gittw history` tells what changed, when, and who did it, from every station: recently, for one task
+  (0.5.0), or for any filter (0.6.0)
 - `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
@@ -126,6 +127,18 @@ ce3d578d  fix the gutter
 `task info` shows only the changes made on this station (`undo.data` isn't shared); this reads every station's
 from git, as far back as the repo goes. `--json` gives the same to clients. The times are when each change was
 committed: the same minute with the auto-commit hook, the next sync without it.
+
+**Recent changes** (0.6.0) — `gittw history` on its own lists the last 20 changes to any task, newest last:
+
+```
+2026-12-19 17:30  djp on yoga  ce3d578d  fix the gutter   due 2026-12-20; +roof
+2026-12-19 18:02  sam on s5    41f0a9c2  buy shingles     completed
+```
+
+Any Taskwarrior filter narrows it: `gittw history project:home -roof`. It picks the tasks that match *now*, so a
+task that has since left the project isn't listed; finished ones are, and the active context is ignored. Nothing
+typed there can change a task, not even `gittw history 12 delete`. `-n 50` shows more, and `--by sam` (or
+`--by s5`) only what that user or station did.
 
 **The clock** (0.5.0) — where two stations change the same field, the later time wins, so a wrong clock wins or
 loses unfairly. `gittw sync` compares this station's clock with the git host's (one small HTTPS request, once a
@@ -371,7 +384,9 @@ gittw status                        # working tree, ahead/behind, incoming by st
 gittw status --fetch --json         # the same, fetched first, as JSON
 gittw setup                         # configure this clone's merge driver (sync does it too)
 gittw log                           # last 10 commits, and who made each
-gittw history 12                    # who changed task 12, when and how (--json for clients)
+gittw history                       # the last 20 changes to any task, and who made them
+gittw history 12                    # everything that happened to task 12 (--json for clients)
+gittw history project:home -n 50    # the last 50 changes to the tasks a filter matches; --by NAME for one person
 gittw log -n 20                     # last 20 commits
 
 gittw pull                          # commit local changes, then pull --rebase
