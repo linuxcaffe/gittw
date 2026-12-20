@@ -11,8 +11,8 @@ uda.user.label = User
 
 # task share: everything shared, by group
 report.share.description = Shared tasks, by group and project
-report.share.columns = id,start.age,group,project,user,priority,due,description.count,urgency
-report.share.labels = ID,Active,Group,Project,User,P,Due,Description,Urg
+report.share.columns = id,start.age,group,user,project,priority,due,description.count,urgency
+report.share.labels = ID,Active,Group,User,Project,P,Due,Description,Urg
 report.share.sort = group+/,project+,urgency-
 report.share.filter = status:pending group.any:
 
