@@ -191,6 +191,7 @@ gittw group create dev git@github.com:you/dev-tasks.git   # whoever starts it, w
 gittw group join dev git@github.com:you/dev-tasks.git     # everyone else, once the git host lets them in
 gittw sync                                                # your own stations, then each group
 gittw group                                               # the groups, and who synced when
+gittw group check                                         # shared tasks that need attention
 gittw group leave dev                                     # stop on this station; the tasks stay
 ```
 
@@ -214,6 +215,16 @@ you put in the group goes at the next sync, and `sync` says how many are newly s
 - A hook that allows one active task at a time (`stop-started`) stops the others' too: don't use it with groups.
 - The group's copy here is in `~/.task/.git/gittw-groups/`. A station can be in groups without a repo of its own
   anywhere else: `gittw init`, then `join`.
+
+**Checking a group** (0.11.0) — `gittw group check` lists shared tasks that need someone's attention, and what to do:
+
+- **Blocked by a private task:** it depends on an open task of yours that isn't in the group, so the others can't see
+  what it waits for. Each station can only tell this about its own private tasks.
+- **For someone unknown:** its `user:` isn't anyone who has synced the group (a typo, or someone yet to join).
+- **Claimed, and untouched** for more than 7 days (`--days N`). One you've put off yourself (`wait`, or `scheduled`
+  ahead) isn't listed.
+
+It changes nothing, and reads what has arrived, so `gittw sync` first. `--json` is for clients.
 
 **News** (0.10.0) — `gittw news` tells what others changed since you last looked, your own tasks first:
 
@@ -477,7 +488,7 @@ gittw log                           # last 10 commits, and who made each
 gittw history                       # the last 20 changes to any task, and who made them
 gittw history 12                    # everything that happened to task 12 (--json for clients)
 gittw history project:home -n 50    # the last 50 changes to the tasks a filter matches; --by NAME for one person
-gittw group                         # your groups; create, join and leave NAME (above)
+gittw group                         # your groups; create, join, check and leave (above)
 gittw unshared                      # open tasks a group rule matches and no group has (--json for clients)
 gittw news                          # what others changed since you last looked (--peek: and don't count it)
 gittw log -n 20                     # last 20 commits
@@ -551,4 +562,4 @@ Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync
 - Language: Python 3
 - Requires: Git, Python 3.6+
 - Platforms: Linux, Android (Termux)
-- Version: 0.10.0
+- Version: 0.11.0

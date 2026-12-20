@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.10.0'
+__version__ = '0.11.0'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -2229,6 +2229,8 @@ def cmd_group(args):
             shutil.rmtree(g.repo)
             g.base_file.unlink(missing_ok=True)
             print(f'Left group {args.name}: this station no longer syncs it. The tasks stay here, and stay in the group.')
+        elif args.group_cmd == 'check':
+            _group_check(task_dir, args)
         else:
             _group_list(task_dir)
     except GroupError as e:
@@ -2281,6 +2283,64 @@ def _group_start(task_dir, args):
     print(f"This station is in group {name}; gittw sync keeps it in step.")
     if args.group_cmd == 'create':
         print(f'The others, once they can reach the repo: gittw group join {name} {remote}')
+
+
+STALE_DAYS = 7                           # gittw group check: claimed, and nothing since
+
+
+def check_group(g, days, now=None):
+    """[{kind, uuid, description, user, detail}]: what in this group needs someone's attention, as far as this
+    station can see. It knows its own private tasks, so `blocked` is only ever about those."""
+    now = now or int(time.time())
+    here, _ = g.local()
+    title = lambda t: _plain(t.get('description', ''))
+    ahead = lambda t: any(t.get(k, '').isdigit() and int(t[k]) > now for k in ('wait', 'scheduled'))
+    members = {who.partition('@')[0].lower() for who in g.stations(GROUP_REF)} | {user(g.task_dir).lower()}
+    found = []
+    for u, t in here.items():
+        if not _in_group(t, g.name) or t.get('status') in FINISHED:
+            continue
+        say = lambda kind, detail, **more: found.append(
+            dict(kind=kind, uuid=u, description=title(t), user=t.get('user', ''), detail=detail, **more))
+        private = [d for d in _list(t, 'depends')
+                   if d in here and here[d].get('status') not in FINISHED and not _in_group(here[d], g.name)]
+        if private:
+            say('blocked', 'waits for ' + '; '.join(f'{d[:8]} {title(here[d])}' for d in private), depends=private)
+        who = t.get('user', '')
+        if who and _plain(who).lower() not in members:
+            say('unknown', f'is for {_plain(who)}, and no one in the group goes by that name')
+        elif who and not ahead(t) and now - int(t.get('modified') or t.get('entry') or now) > days * 86400:
+            say('stale', f"is {_plain(who)}'s, and hasn't changed in {(now - int(t.get('modified') or t.get('entry') or now)) // 86400} days")
+    return found
+
+
+CHECKS = (('blocked', 'Waiting for a private task of yours, which the others can\'t see',
+           'share that one too (task UUID modify group:{g}), or say so in an annotation'),
+          ('unknown', 'For someone who isn\'t in the group', 'fix the name: task UUID modify user:NAME'),
+          ('stale', 'Claimed, and untouched since', 'ask, or put it back: task UUID modify user:'))
+
+
+def _group_check(task_dir, args):
+    import json
+    names = joined_groups(task_dir)
+    if args.name and args.name not in names:
+        raise GroupError(f"this station isn't in group {args.name}")
+    if not names:
+        raise GroupError("this station isn't in any group")
+    found = {n: check_group(Group(n, task_dir), args.days) for n in ([args.name] if args.name else names)}
+    if args.json:
+        print(json.dumps(found, indent=2, ensure_ascii=False))
+        return
+    for name, items in found.items():
+        if not items:
+            print(f'Group {name}: nothing needs attention.')
+        for kind, what, todo in CHECKS:
+            some = [i for i in items if i['kind'] == kind]
+            if some:
+                print(f'Group {name}: {what}:')
+                for i in some:
+                    print(f"  {i['uuid'][:8]}  {i['description']}\n            {i['detail']}")
+                print(f'  → {todo.format(g=name)}')
 
 
 def _group_list(task_dir):
@@ -2387,7 +2447,7 @@ def main():
     p_uns.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     p_uns.set_defaults(func=cmd_unshared)
 
-    p_group = sub.add_parser('group', help='Share the tasks in a group: create, join, leave; alone, list them')
+    p_group = sub.add_parser('group', help='Share the tasks in a group: create, join, check, leave; alone, list them')
     p_group.set_defaults(func=cmd_group)
     group_sub = p_group.add_subparsers(dest='group_cmd')
     for verb, what in (('create', 'Start a group in an empty private repo'), ('join', 'Join a group someone started')):
@@ -2395,6 +2455,12 @@ def main():
         g_new.add_argument('name')
         g_new.add_argument('remote', help="its repo, e.g. git@github.com:user/dev-tasks.git")
         g_new.add_argument('--yes', action='store_true', help="don't ask before sending tasks")
+    g_check = group_sub.add_parser('check', help='Shared tasks that need attention: blocked by a private one, '
+                                   'for someone unknown, claimed but untouched')
+    g_check.add_argument('name', nargs='?', help='only this group')
+    g_check.add_argument('--days', type=int, default=STALE_DAYS, metavar='N',
+                         help=f'untouched for more than N days (default: {STALE_DAYS})')
+    g_check.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     group_sub.add_parser('leave', help="Stop syncing a group on this station (its tasks stay)").add_argument('name')
 
     p_remote = sub.add_parser('remote', help='Manage remotes')
