@@ -130,3 +130,31 @@ def test_dropping_a_duplicate_line_in_one_file_is_not_a_removal(stations):
         f.write_text(text)
         a.git('commit', '-qam', 'x')
     assert said(a) == [('seed task', 'added'), ('seed task', 'project p')]
+
+
+@pytest.mark.parametrize('n, folds', [(3, False), (5, True)])
+def test_a_purge_is_one_line(own, n, folds):
+    """0.7.0: purging hundreds of tasks buried everything else in the list."""
+    a = own
+    for i in range(n):
+        a.task('add', '--', f'junk{i}')
+    junk = [t['uuid'] for t in a.tasks('description.has:junk')]
+    a.git('commit', '-qam', 'x')
+    a.task('rc.bulk=0', *junk, 'delete')
+    a.gittw('sync')                     # gc: task purges only what's in completed.data
+    a.task('rc.bulk=0', 'status:deleted', 'purge')
+    for commit in (False, True):                                   # before it's committed, and after
+        if commit:
+            a.git('commit', '-qam', 'purge')
+        gone = [e for e in listed(a, '-n', '100') if e['changes'] == ['removed from the data files']]
+        if folds:
+            [e] = gone
+            assert (e['description'], e['uuid'], e['tasks']) == (f'{n} tasks', '', n) and bool(e['commit']) == commit
+            [last] = listed(a, '-n', '1')
+            assert last == dict(e, date=last['date']), 'one line counts as one'
+            assert listed(a, '-n', '2')[0]['changes'] == ['deleted']
+            assert f'{n} tasks' in a.gittw('history').stdout.splitlines()[-1]
+        else:
+            assert sorted(e['uuid'] for e in gone) == sorted(junk) and 'tasks' not in gone[0]
+    one = json.loads(a.gittw('history', junk[0], '--json').stdout)['changes']
+    assert one[-1]['changes'] == ['removed from the data files'], 'a task\'s own history still says so'

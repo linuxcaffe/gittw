@@ -140,6 +140,8 @@ task that has since left the project isn't listed; finished ones are, and the ac
 typed there can change a task, not even `gittw history 12 delete`. `-n 50` shows more, and `--by sam` (or
 `--by s5`) only what that user or station did.
 
+A purge of more than three tasks is one line, `726 tasks  removed from the data files` (0.7.0).
+
 What it has read is kept in `.git/gittw-history.json` (0.7.0; this station's only, never shared, safe to delete), so
 only newer commits are read each time: on a phone with 7,400 commits, 0.7 s instead of 3.8.
 

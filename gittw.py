@@ -27,6 +27,7 @@ if _os_timing.environ.get('TW_TIMING'):
 
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from datetime import datetime
 import re
@@ -708,6 +709,9 @@ def _split_history_args(argv):
     return options + ['--'] + words
 
 
+FOLD_OVER = 3               # more tasks than this removed in one commit are one line in the list
+
+
 def cmd_history(args):
     import json
     task_dir = get_task_dir()
@@ -722,6 +726,8 @@ def cmd_history(args):
     if one and not found:
         sys.exit(f"gittw: no task {words[0]!r} here")
     title = description(found[0]['new'] or found[0]['old']) if one else ''
+    purged = {} if one else Counter(e['commit'] for e in found if not e['new'])
+    folded = set()
     for e in found:
         if limit is not None and len(events) >= limit:
             break
@@ -729,6 +735,12 @@ def cmd_history(args):
             continue
         old, new = e.pop('old'), e.pop('new')
         changes = task_changes(old, new)
+        if not new and purged.get(e['commit'], 0) > FOLD_OVER:       # a purge: one line for all of it
+            if e['commit'] not in folded:
+                folded.add(e['commit'])
+                n = purged[e['commit']]
+                events.append(dict(e, uuid='', description=f'{n} tasks', tasks=n, changes=changes))
+            continue
         if changes:
             if not one:                               # the description has its own column
                 changes = ['added'] if not old and parse_task(new) else changes
@@ -751,7 +763,7 @@ def cmd_history(args):
     wide, long = max(map(len, whose)), max(map(len, names))
     for e, w, d in zip(events, whose, names):
         when = datetime.strptime(e['date'][:16], '%Y-%m-%dT%H:%M').strftime('%Y-%m-%d %H:%M')
-        print(f"{when}  {w:<{wide}}  " + ('' if one else f"{e['uuid'][:8]}  {d:<{long}}  ") + '; '.join(e['changes'])
+        print(f"{when}  {w:<{wide}}  " + ('' if one else f"{e['uuid'][:8]:<8}  {d:<{long}}  ") + '; '.join(e['changes'])
               + ('' if e['commit'] else '  (not committed yet)'))
 
 
