@@ -264,15 +264,19 @@ def http_date(offset):
 
 
 @pytest.mark.parametrize('answers, want', [
-    ([{'Date': http_date(0)}], 0), ([{'Date': http_date(-181)}], 181), ([{'Date': http_date(300)}], -300),
-    ([{'Date': http_date(-500), 'Age': '500'}], 0), ([{}], None), ([{'Date': 'rubbish'}], None),
+    ([{'Date': 0}], 0), ([{'Date': -181}], 181), ([{'Date': 300}], -300),
+    ([{'Date': -500, 'Age': '500'}], 0), ([{}], None), ([{'Date': 'rubbish'}], None),
     ([TimeoutError()], None), ([OSError('no network')], None),
-    ([__import__('ssl').SSLError('CERTIFICATE_VERIFY_FAILED'), {'Date': http_date(-9e6)}], 9e6),
+    ([__import__('ssl').SSLError('CERTIFICATE_VERIFY_FAILED'), {'Date': -9e6}], 9e6),
     ([__import__('ssl').SSLError('WRONG_VERSION_NUMBER')], None)])
 def test_the_skew_comes_from_the_hosts_date(monkeypatch, answers, want):
     import http.client
     monkeypatch.setattr(http.client, 'HTTPSConnection', FakeHTTPS)
-    FakeHTTPS.answers, FakeHTTPS.paths = list(answers), []
+    # the dates are made here, not in the list above: pytest builds that when it loads the file, a minute
+    # before this runs in a full suite
+    FakeHTTPS.answers = [dict(x, Date=http_date(x['Date'])) if isinstance(x, dict) and isinstance(x.get('Date'), (int, float))
+                         else x for x in answers]
+    FakeHTTPS.paths = []
     got = gittw.clock_skew('git.example.org')
     assert got is None if want is None else abs(got - want) < 30
     assert all(m == 'HEAD' and p != '/' for m, p in FakeHTTPS.paths), 'a cacheable page has an old Date'
