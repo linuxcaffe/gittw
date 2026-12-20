@@ -1,0 +1,52 @@
+# share.rc — sharing tasks with gittw: the group: and user: attributes, and their reports
+# Installed to ~/.task/config/share.rc and included from included.rc (Taskwarrior reads it).
+# Which new tasks get a group by themselves: group.<name>.auto in gittw.rc.
+
+# group: who a task is shared with (one group, or none: private). user: whose task it is.
+uda.group.type = string
+uda.group.label = Group
+uda.user.type = string
+uda.user.label = User
+
+# task share: everything shared, by group
+report.share.description = Shared tasks, by group and project
+report.share.columns = id,start.age,group,project,user,priority,due,description.count,urgency
+report.share.labels = ID,Active,Group,Project,User,P,Due,Description,Urg
+report.share.sort = group+/,project+,urgency-
+report.share.filter = status:pending group.any:
+
+# task mine: shared and yours. Who you are: gittw.user in local.rc (not set: an empty list)
+report.mine.description = Shared tasks that are yours (gittw.user)
+report.mine.columns = id,start.age,group,project,priority,due,description.count,urgency
+report.mine.labels = ID,Active,Group,Project,P,Due,Description,Urg
+report.mine.sort = start-,urgency-
+report.mine.filter = status:pending group.any: ( user == rc.gittw.user )
+
+# task others: shared and someone else's
+report.others.description = Shared tasks that are someone else's
+report.others.columns = id,start.age,user,group,project,priority,due,description.count,urgency
+report.others.labels = ID,Active,User,Group,Project,P,Due,Description,Urg
+report.others.sort = user+/,start-,urgency-
+report.others.filter = status:pending group.any: user.any: ( user != rc.gittw.user )
+
+# task unclaimed: shared and nobody's yet. Claim one: task 42 modify user:sam
+report.unclaimed.description = Shared tasks nobody has taken
+report.unclaimed.columns = id,group,project,priority,due,description.count,urgency
+report.unclaimed.labels = ID,Group,Project,P,Due,Description,Urg
+report.unclaimed.sort = group+/,urgency-
+report.unclaimed.filter = status:pending group.any: user.none:
+
+# task review: shared, finished as far as its user is concerned, and waiting for a second look
+report.review.description = Shared tasks waiting for review (+review)
+report.review.columns = id,user,group,project,due,description
+report.review.labels = ID,User,Group,Project,Due,Description
+report.review.sort = user+/,urgency-
+report.review.filter = status:pending group.any: +review
+
+# gittw unshared: what your group.<name>.auto rules match and no group has
+# (task unshared, on its own, lists every open task without a group)
+report.unshared.description = Tasks in no group (gittw unshared: only those a rule matches)
+report.unshared.columns = id,project,tags,description.count
+report.unshared.labels = ID,Project,Tags,Description
+report.unshared.sort = project+,entry+
+report.unshared.filter = status:pending group.none: -private

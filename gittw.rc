@@ -19,3 +19,11 @@ gittw.gc_at_sync = yes
 
 # Warn at sync when this station's clock is more than a minute off the git host's. no = never ask.
 gittw.clock_check = yes
+
+# Put new tasks in a group by themselves (group:dev), when one of these matches:
+#   project:tw      tw and tw.web, but not tw2nb    project.is:tw   tw alone
+#   +dev            a tag                           desc.has:gittw  the description contains it
+# Separate them with commas; the first group that matches wins. A group you type wins over any rule,
+# and +private keeps a task out. Only when a task is added, never when it's modified: `gittw unshared`
+# lists the others. A rule in ~/.task/local.rc replaces this one for the same group.
+# group.dev.auto = project:tw, project:nb, +dev

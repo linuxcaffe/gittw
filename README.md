@@ -15,6 +15,8 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   station and when each one last synced; `--json` for clients (0.3.0)
 - `gittw history` tells what changed, when, and who did it, from every station: recently, for one task
   (0.5.0), or for any filter (0.6.0)
+- Tasks can be marked for sharing: `group:dev` (who with) and `user:sam` (whose), by hand or by your own
+  rules, with reports: `task share`, `mine`, `others`, `unclaimed`, `review` (0.8.0; syncing a group is next)
 - `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
@@ -145,6 +147,42 @@ A purge of more than three tasks is one line, `726 tasks  removed from the data 
 What it has read is kept in `.git/gittw-history.json` (0.7.0; this station's only, never shared, safe to delete), so
 only newer commits are read each time: on a phone with 7,400 commits, 0.7 s instead of 3.8.
 
+**Groups** (0.8.0) — `group:` says who a task is shared with (one group, or none: it's private), `user:` whose
+task it is. **So far this only marks tasks: nothing is sent to anyone yet.** Syncing a group through its own repo
+is the next step. By hand:
+
+```bash
+task 42 modify group:dev              # share it; nobody's yet
+task 42 modify user:sam               # Sam's
+```
+
+Or by rule, in `config/gittw.rc` (or `local.rc`, which wins):
+
+```ini
+group.dev.auto = project:tw, project:nb, +dev
+```
+
+| Term | Matches |
+|---|---|
+| `project:tw` | `tw` and `tw.web`, but not `tw2nb` or `tw-web` (Taskwarrior's own `project:tw` matches those too) |
+| `project.is:tw` | `tw` alone |
+| `+dev` | a tag |
+| `desc.has:gittw` | the description contains it, in any case |
+
+A rule applies once, when a task is added, and says so: `gittw: group:dev (project:tw)`. The first group that
+matches wins; a group you type wins over any rule; `+private` keeps a task out. Modifying a task never shares it,
+so renaming a project can't: `gittw unshared` lists the open tasks a rule matches and no group has. Recurring and
+logged tasks are left for you to mark.
+
+| Report | Shows |
+|---|---|
+| `task share` | everything shared, by group and project |
+| `task mine` | shared and yours (`gittw.user` in `local.rc`; without it, nothing) |
+| `task others` | shared and someone else's |
+| `task unclaimed` | shared, with no `user:` yet |
+| `task review` | shared and `+review` |
+| `gittw unshared` | what your rules match and no group has (`--json` for clients) |
+
 **The clock** (0.5.0) — where two stations change the same field, the later time wins, so a wrong clock wins or
 loses unfairly. `gittw sync` compares this station's clock with the git host's (one small HTTPS request, once a
 day while it's right) and warns past 60 seconds; it never changes the clock, and no answer means no warning. It
@@ -272,8 +310,9 @@ From this point, daily use is identical to any other machine: `gittw sync` befor
 tw -I gittw
 ```
 
-Installs `gittw` to `~/.task/scripts/`, the hook to `~/.task/hooks/`, and `config/gittw.rc` (added to
-`included.rc`). The hook is on by default.
+Installs `gittw` to `~/.task/scripts/`, its two hooks to `~/.task/hooks/`, and two files in `~/.task/config/`:
+`gittw.rc` (settings only gittw reads) and `share.rc` (the `group:` and `user:` attributes and their reports,
+included from `included.rc`). Auto-commit is on by default; the on-add hook does nothing until you write a rule.
 
 ## Configuration
 
@@ -392,6 +431,7 @@ gittw log                           # last 10 commits, and who made each
 gittw history                       # the last 20 changes to any task, and who made them
 gittw history 12                    # everything that happened to task 12 (--json for clients)
 gittw history project:home -n 50    # the last 50 changes to the tasks a filter matches; --by NAME for one person
+gittw unshared                      # open tasks a group rule matches and no group has (--json for clients)
 gittw log -n 20                     # last 20 commits
 
 gittw pull                          # commit local changes, then pull --rebase
@@ -449,6 +489,7 @@ If you run [tw-web](https://github.com/linuxcaffe/tw-web), the hamburger menu Sy
 
 Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync` wrapper and tw-web `/api/sync` endpoint are implemented. The following are not yet implemented:
 
+- Syncing a group's tasks to its own repo (`gittw group create` / `join`); `group:` only marks them so far
 - Conflict resolution guidance for a rebase conflict in a file other than the task data
 
 ## Further reading
@@ -463,4 +504,4 @@ Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync
 - Language: Python 3
 - Requires: Git, Python 3.6+
 - Platforms: Linux, Android (Termux)
-- Version: 0.7.0
+- Version: 0.8.0

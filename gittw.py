@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.7.0'
+__version__ = '0.8.0'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -1522,6 +1522,68 @@ def cmd_undo(args):
     print(f"Run 'gittw sync' to push when ready.")
 
 
+# ── groups ────────────────────────────────────────────────────────────────────
+
+def _group_hook():
+    """The on-add hook as a module: its rules decide here too, so the two can't disagree. It's beside
+    gittw.py in the repo, and in the task dir's hooks/ once installed (also when hook-ctrl turned it off)."""
+    import importlib.machinery
+    import importlib.util
+    name = 'on-add_zz-gittw.py'
+    for folder in (Path(__file__).resolve().parent, get_task_dir() / 'hooks'):
+        if (folder / name).is_file():
+            loader = importlib.machinery.SourceFileLoader('gittw_on_add', str(folder / name))
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            writes, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # no __pycache__ in hooks/
+            try:
+                loader.exec_module(module)
+            finally:
+                sys.dont_write_bytecode = writes
+            return module
+    sys.exit(f'gittw: {name} is missing; reinstall gittw (tw -I gittw)')
+
+
+def cmd_unshared(args):
+    """Open tasks that a group.<name>.auto rule matches and no group has."""
+    import json
+    hook = _group_hook()
+    rules = hook.read_rules(str(get_task_dir()))
+    if not rules:
+        print('No rules yet. Add one to ~/.task/config/gittw.rc, for example:\n'
+              '  group.dev.auto = project:tw, +dev')
+        return 0
+    for group, terms in rules:
+        for term in terms:
+            if hook.term_matches(term, {}) is None:
+                print(f"gittw: group.{group}.auto: '{term}' isn't a term gittw knows, so it matches nothing",
+                      file=sys.stderr)
+    base = ['task', f'rc.data.location={get_task_dir()}', 'rc.hooks=off', 'rc.context=none', 'rc.gc=off',
+            'rc.recurrence=off', 'rc.confirmation=no']
+    r = subprocess.run(base + ['rc.verbose=nothing', 'rc.json.array=on', 'status:pending', 'export'],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        sys.exit(f'gittw: task export failed: {r.stderr.strip()}')
+    found = {}
+    for t in json.loads(r.stdout or '[]'):
+        hit = hook.group_for(t, rules) if hook.stampable(t) else None
+        if hit:
+            found.setdefault(hit[0], []).append(t)
+    if args.json:
+        print(json.dumps([dict(uuid=t['uuid'], description=t.get('description', ''),
+                               project=t.get('project', ''), group=g) for g, ts in found.items() for t in ts],
+                         ensure_ascii=False))
+        return 0
+    if not found:
+        print('Nothing: every open task a rule matches has a group, or is +private.')
+    for group, tasks in found.items():
+        n = len(tasks)
+        print(f"{n} task{'s' if n != 1 else ''} for group:{group}. Share one: task ID modify group:{group}",
+              flush=True)
+        subprocess.run(base + ['rc.verbose=label', *(t['uuid'] for t in tasks), 'unshared'],
+                       stdin=subprocess.DEVNULL)
+    return 0
+
+
 def cmd_remote(args):
     task_dir = get_task_dir()
     if args.remote_cmd == 'add':
@@ -1599,6 +1661,10 @@ def main():
     p_undo.add_argument('-n', type=int, default=10, metavar='N',
                         help='Commits to show in interactive list (default: 10)')
     p_undo.set_defaults(func=cmd_undo)
+
+    p_uns = sub.add_parser('unshared', help='Open tasks a group.<name>.auto rule matches and no group has')
+    p_uns.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
+    p_uns.set_defaults(func=cmd_unshared)
 
     p_remote = sub.add_parser('remote', help='Manage remotes')
     remote_sub = p_remote.add_subparsers(dest='remote_cmd', required=True)
