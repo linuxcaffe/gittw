@@ -6,6 +6,18 @@ None set, or a task that has a group or is tagged +private: the task passes thro
 Only on add, never on modify, so moving a task to another project can't share it; `gittw unshared`
 lists what a rule matches and no group has. zz-: after the hooks that set tags (wikitags) or a project.
 """
+import os as _os_timing, time as _time_module
+if _os_timing.environ.get('TW_TIMING'):
+    import atexit as _atexit
+    _t0 = _time_module.perf_counter()
+
+    def _report_timing(_f=__file__):
+        elapsed = (_time_module.perf_counter() - _t0) * 1000
+        import os.path as _osp
+        print(f"[timing] {_osp.basename(_f)}: {elapsed:.1f}ms", file=__import__('sys').stderr)
+
+    _atexit.register(_report_timing)
+
 import os
 import sys
 
