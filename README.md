@@ -17,7 +17,7 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   (0.5.0), or for any filter (0.6.0)
 - **Share some tasks with other people and keep the rest private** (0.9.0): tasks in `group:dev` sync through
   the group's own repo; `user:sam` says whose each is. By hand or by your own rules, with reports: `task share`,
-  `mine`, `others`, `unclaimed`, `review` (0.8.0)
+  `mine`, `others`, `unclaimed`, `review` (0.8.0); `gittw news` tells what others changed since you looked (0.10.0)
 - `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
@@ -214,6 +214,20 @@ you put in the group goes at the next sync, and `sync` says how many are newly s
 - A hook that allows one active task at a time (`stop-started`) stops the others' too: don't use it with groups.
 - The group's copy here is in `~/.task/.git/gittw-groups/`. A station can be in groups without a repo of its own
   anywhere else: `gittw init`, then `join`.
+
+**News** (0.10.0) — `gittw news` tells what others changed since you last looked, your own tasks first:
+
+```
+2 tasks changed by others since 2026-12-20 09:12 (* yours):
+* 029c63c8  fix the gutter
+      12-20 13:40  sam on s5: started; annotated "needs a longer ladder"
+  e8eb451d  buy shingles
+      12-20 13:52  sam on s5: completed
+```
+
+Looking is what marks it read, on this station only; `--peek` doesn't, and `--json` is for clients (with `--peek`, for a
+badge). It reads what has arrived, so `gittw sync` first. "Others" goes by `gittw.user`: what you did on another
+station isn't news, as long as that station has your name too. With no name here, it's every other station.
 
 **The clock** (0.5.0) — where two stations change the same field, the later time wins, so a wrong clock wins or
 loses unfairly. `gittw sync` compares this station's clock with the git host's (one small HTTPS request, once a
@@ -465,6 +479,7 @@ gittw history 12                    # everything that happened to task 12 (--jso
 gittw history project:home -n 50    # the last 50 changes to the tasks a filter matches; --by NAME for one person
 gittw group                         # your groups; create, join and leave NAME (above)
 gittw unshared                      # open tasks a group rule matches and no group has (--json for clients)
+gittw news                          # what others changed since you last looked (--peek: and don't count it)
 gittw log -n 20                     # last 20 commits
 
 gittw pull                          # commit local changes, then pull --rebase
@@ -536,4 +551,4 @@ Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync
 - Language: Python 3
 - Requires: Git, Python 3.6+
 - Platforms: Linux, Android (Termux)
-- Version: 0.9.0
+- Version: 0.10.0

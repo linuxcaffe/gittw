@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.9.0'
+__version__ = '0.10.0'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -767,6 +767,83 @@ def cmd_history(args):
         when = datetime.strptime(e['date'][:16], '%Y-%m-%dT%H:%M').strftime('%Y-%m-%d %H:%M')
         print(f"{when}  {w:<{wide}}  " + ('' if one else f"{e['uuid'][:8]:<8}  {d:<{long}}  ") + '; '.join(e['changes'])
               + ('' if e['commit'] else '  (not committed yet)'))
+
+
+# ── news: what others changed since you last looked ───────────────────────────
+
+NEWS_SEEN = 'gittw-news.json'            # in .git: this station's only, never committed
+NEWS_FIRST = 20                          # changes told the first time, when nothing says where to start
+
+
+def _news_key(e):
+    """A change, recognisably the same after a rebase gave its commit another id."""
+    return f"{e['date']} {e['user']} {e['station']} {e['uuid']}"
+
+
+def news(task_dir):
+    """([changes others made since the last look, oldest first], when that was or None, what to keep)."""
+    import json
+    said = lambda *args: git(list(args), task_dir=task_dir, check=False, capture=True).stdout.strip()
+    path = Path(task_dir) / (said('rev-parse', '--git-dir') or '.git') / NEWS_SEEN
+    try:
+        kept = json.loads(path.read_text(encoding='utf-8'))
+        at, when, seen = str(kept['at']), str(kept['when']), set(kept['seen'])
+    except (OSError, ValueError, KeyError, TypeError):
+        at, when, seen = '', None, set()
+    me, here = user(task_dir).lower(), station(task_dir).lower()
+    # Without a name of its own, this station only knows the other stations from itself
+    others = [e for e in reversed(history_events(task_dir)) if e['commit'] and
+              (e['user'] and e['user'].lower() != me if me else e['station'] and e['station'].lower() != here)]
+    since = lambda rev: {c for c in said('log', '--format=%h', f'{rev}..HEAD').split()}
+    start = said('merge-base', at, 'HEAD') if at else ''          # at itself, unless history was rewritten
+    if start:
+        new = since(start)
+        fresh = [e for e in others if e['commit'] in new and _news_key(e) not in seen]
+    else:
+        fresh = others[-NEWS_FIRST:]
+    # From here next time: the last commit a sync can't rebase, and what was told after it
+    shared = said('merge-base', 'HEAD', '@{u}') or said('rev-parse', '--verify', '-q', 'HEAD')
+    later = since(shared) if shared else set()
+    keep = {'at': shared, 'when': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'seen': [_news_key(e) for e in others if e['commit'] in later]}
+    return fresh, when, (path, keep)
+
+
+def cmd_news(args):
+    import json
+    task_dir = get_task_dir()
+    fresh, when, (path, keep) = news(task_dir)
+    me, tasks = user(task_dir).lower(), {}
+    for e in fresh:
+        new, old = parse_task(e['new'] or '') or {}, parse_task(e['old'] or '') or {}
+        changes = task_changes(e['old'], e['new'])
+        if not changes:
+            continue
+        t = tasks.setdefault(e['uuid'], {'uuid': e['uuid'], 'changes': []})
+        t['description'] = _plain((new or old).get('description', ''))
+        t['yours'] = bool(me) and (new or old).get('user', '').lower() == me
+        t['changes'].append({'date': e['date'], 'user': e['user'], 'station': e['station'],
+                             'changes': ['added'] if not old and new else changes})
+    told = sorted(tasks.values(), key=lambda t: not t['yours'])            # yours first, else in order
+    if args.json:
+        print(json.dumps({'since': when, 'tasks': told}, indent=2, ensure_ascii=False))
+    else:
+        since = f' since {datetime.fromisoformat(when):%Y-%m-%d %H:%M}' if when else ''
+        if not told:
+            print(f'No news: nobody else changed a task{since}.')
+        else:
+            n = len(told)
+            print(f"{n} task{'s' if n != 1 else ''} changed by others{since or ' lately'}"
+                  + (' (* yours):' if any(t['yours'] for t in told) else ':'))
+        for t in told:
+            print(f"{'*' if t['yours'] else ' '} {t['uuid'][:8]}  {t['description']}")
+            for c in t['changes']:
+                day = datetime.strptime(c['date'][:16], '%Y-%m-%dT%H:%M').strftime('%m-%d %H:%M')
+                print(f"      {day}  {by(c['user'], c['station'])}: {'; '.join(c['changes'])}")
+    if not args.peek:
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(keep), encoding='utf-8')
+        os.replace(tmp, path)
 
 
 # ── the clock ─────────────────────────────────────────────────────────────────
@@ -2083,7 +2160,7 @@ class Group:
         if p['changed']:
             parts.append(f"{len(p['changed'])} sent")
         if p['take']:
-            parts.append(f"{len(p['take'])} received")
+            parts.append(f"{len(p['take'])} received (gittw news)")
         if p['unshared']:
             parts.append(f"{n(p['unshared'])} taken out (others' copies are deleted at their next sync; "
                          f"the group's git history still has them)")
@@ -2273,6 +2350,11 @@ def main():
     p_hist.add_argument('--by', metavar='NAME', help='only those made by this user or station')
     p_hist.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     p_hist.set_defaults(func=cmd_history)
+
+    p_news = sub.add_parser('news', help='What others changed since you last looked')
+    p_news.add_argument('--peek', action='store_true', help="don't count this as looking")
+    p_news.add_argument('--json', action='store_true', help='as JSON (for clients; with --peek, for a badge)')
+    p_news.set_defaults(func=cmd_news)
 
     p_log = sub.add_parser('log', help='Show recent commits, and who made each')
     p_log.add_argument('-n', type=int, default=10, metavar='N',
