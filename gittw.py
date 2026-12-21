@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.13.0'
+__version__ = '0.13.1'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -132,6 +132,9 @@ backlog.data
 # Debug and cache logs
 logs/
 config/.cmx_stale
+
+# This station only: gittw.device, gittw.user and other per-station settings
+local.rc
 
 # awesome-taskwarrior installed packages — reinstall from registry on each machine
 awesome-taskwarrior/
@@ -291,6 +294,9 @@ def _adopt_existing_repo(task_dir, remote):
     gitignore_path = task_dir / '.gitignore'
     if gitignore_path.exists():
         print(f".gitignore already exists — will not overwrite.")
+        if not re.search(r'^/?local\.rc\s*$', gitignore_path.read_text(errors='replace'), re.M):
+            print("  It doesn't list local.rc, which is this station's own: add it (echo local.rc >> .gitignore),\n"
+                  "  and if it's tracked, give each station its own copy before git rm --cached local.rc.")
     else:
         print(f"\nWill create .gitignore (excludes undo.data, backlog.data, logs/, etc.)")
 

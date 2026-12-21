@@ -335,13 +335,15 @@ echo 'gittw.device = laptop' >> ~/.task/local.rc   # and gittw.user, if you shar
 gittw sync
 ```
 
-`local.rc` is per station: keep it out of git (`echo local.rc >> ~/.task/.gitignore`). An Android phone runs
+`local.rc` is per station, and `gittw init` keeps it out of git (0.13.1; on a repo set up earlier, check that
+`.gitignore` lists it: `init` says so when it doesn't). An Android phone runs
 gittw in Termux; [tw-mobilize](https://github.com/linuxcaffe/tw-mobilize) sets one up (Taskwarrior 2.6, the
 clone, `local.rc`, tw-web).
 
 ### What to keep out of git
 
-`gittw init` writes a `.gitignore` for Taskwarrior's runtime files (`undo.data`, `backlog.data`, locks, logs).
+`gittw init` writes a `.gitignore` for Taskwarrior's runtime files (`undo.data`, `backlog.data`, locks, logs) and
+`local.rc`.
 Whether `hooks/` and `scripts/` should travel depends on whether they're the same on every station; with
 awesome-taskwarrior they are, since its manifest records `~/.task/…` paths.
 
@@ -372,6 +374,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.13.1 | `gittw init` keeps `local.rc` out of git; the README rewritten |
 | 0.13.0 | `gittw claim`: take a shared task, unless it's someone else's |
 | 0.12.0 | `gittw handback` and `state:review`; `state` travels in a group |
 | 0.11.1 | `task share` shows the user before the project |
@@ -390,4 +393,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.13.0
+- Version: 0.13.1
