@@ -180,7 +180,7 @@ logged tasks are left for you to mark.
 | `task mine` | shared and yours (`gittw.user` in `local.rc`; without it, nothing) |
 | `task others` | shared and someone else's |
 | `task unclaimed` | shared, with no `user:` yet |
-| `task review` | shared and `+review` |
+| `task review` | shared and `state:review` (`+review` too, the tag before 0.12.0) |
 | `gittw unshared` | what your rules match and no group has (`--json` for clients) |
 
 **Syncing a group** (0.9.0) — a group is a small private git repo that holds only its tasks, never your `~/.task`.
@@ -200,7 +200,7 @@ you put in the group goes at the next sync, and `sync` says how many are newly s
 
 | | |
 |---|---|
-| What travels | description, status, project, tags, priority, annotations, `user`, start, due, scheduled, until, and dependencies on tasks also in the group |
+| What travels | description, status, project, tags, priority, annotations, `user`, `state` (0.12.0), start, due, scheduled, until, and dependencies on tasks also in the group |
 | What stays yours | `wait`, every other attribute, and dependencies on private tasks. They survive others' changes |
 | What's never sent | tasks tagged `+private`, and recurring templates (their instances go, as plain tasks) |
 | Two people change one task | merged field by field, as between your own stations |
@@ -215,6 +215,17 @@ you put in the group goes at the next sync, and `sync` says how many are newly s
 - A hook that allows one active task at a time (`stop-started`) stops the others' too: don't use it with groups.
 - The group's copy here is in `~/.task/.git/gittw-groups/`. A station can be in groups without a repo of its own
   anywhere else: `gittw init`, then `join`.
+
+**Handing a task back** (0.12.0) — when you've done a shared task someone else added, give it back for review:
+
+```bash
+gittw handback 42 "Fixed in abc1234; tests pass"   # an ID, a UUID or its first 8 characters
+```
+
+It annotates the note, stops the task, sets `user:` to whoever added it (from the history; `--to NAME` for
+someone else) and `state:review`, then syncs (`--no-sync` doesn't). The task stays open: `task review` lists it,
+and they finish it or send it back. `state:` is the field tw-web's Kanban lanes use, so it's in the review lane
+too, for everyone in the group: `state` travels. Taskwarrior alone needs no Kanban; gittw defines `state`.
 
 **Checking a group** (0.11.0) — `gittw group check` lists shared tasks that need someone's attention, and what to do:
 

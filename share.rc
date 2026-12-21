@@ -8,6 +8,10 @@ uda.group.type = string
 uda.group.label = Group
 uda.user.type = string
 uda.user.label = User
+# state: where a task is in its work; gittw handback sets state:review. tw-web's Kanban lanes are states too
+# (the same definition is in its tw-web.rc), so a handed-back task is in the review lane
+uda.state.type = string
+uda.state.label = State
 
 # task share: everything shared, by group
 report.share.description = Shared tasks, by group and project
@@ -38,11 +42,11 @@ report.unclaimed.sort = group+/,urgency-
 report.unclaimed.filter = status:pending group.any: user.none:
 
 # task review: shared, finished as far as its user is concerned, and waiting for a second look
-report.review.description = Shared tasks waiting for review (+review)
+report.review.description = Shared tasks waiting for review (state:review; +review before 0.12.0)
 report.review.columns = id,user,group,project,due,description
 report.review.labels = ID,User,Group,Project,Due,Description
 report.review.sort = user+/,urgency-
-report.review.filter = status:pending group.any: +review
+report.review.filter = status:pending group.any: ( state:review or +review )
 
 # gittw unshared: what your group.<name>.auto rules match and no group has
 # (task unshared, on its own, lists every open task without a group)

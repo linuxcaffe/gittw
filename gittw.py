@@ -1689,9 +1689,11 @@ GROUP_REF = 'refs/remotes/origin/main'
 GROUP_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
 FULL_UUID_RE = re.compile(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 # What travels. Not `wait` (it would hide the task from everyone), nor any other attribute: those stay on
-# the station. `start` does: the others see what's being worked on.
+# the station. `start` does: the others see what's being worked on; so does `state` (0.12.0): review, or
+# whichever Kanban lane, is the same for everyone.
 GROUP_DATES = ('entry', 'modified', 'start', 'end', 'due', 'scheduled', 'until')
-GROUP_FIELDS = GROUP_DATES + ('uuid', 'description', 'status', 'project', 'priority', 'tags', 'depends', 'user', 'group')
+GROUP_FIELDS = GROUP_DATES + ('uuid', 'description', 'status', 'project', 'priority', 'tags', 'depends', 'user', 'group',
+                               'state')
 
 
 class GroupError(Exception):
@@ -2360,6 +2362,52 @@ def _group_list(task_dir):
         print('No groups yet. Start one with an empty private repo: gittw group create NAME REMOTE')
 
 
+REVIEW_STATE = 'review'                  # state:review, as tw-web's Kanban lane of that name
+
+
+def creator(uuid, task_dir):
+    """Who added the task, as this station's history has it: the User: of its first change ('' if not known)."""
+    first = [e for e in history_events(task_dir, {uuid}) if e['old'] is None]
+    return first[-1]['user'] if first else ''
+
+
+def cmd_handback(args):
+    """Give a shared task back to whoever added it, for review: annotate (the note), stop, user:<them>,
+    state:review; then sync. The task stays open: they look, then finish it or send it back."""
+    task_dir = get_task_dir()
+    uuid = find_task(args.task, task_dir)
+    t = next((parse_task(l) for f in DATA_FILES for l in _read_lines(task_dir / f)
+              if uuid and f'uuid:"{uuid}"' in l), None)
+    if not t:
+        sys.exit(f"gittw: no task {args.task!r} here (give an ID, a UUID or its first 8 characters)")
+    if not t.get('group'):
+        sys.exit(f"gittw: {uuid[:8]} isn't shared (it has no group:); there's no one to hand it back to")
+    if t.get('status') in FINISHED or t.get('status') == 'recurring':
+        sys.exit(f"gittw: {uuid[:8]} is {t.get('status')}; only an open task can go back for review")
+    me = user(task_dir)
+    to = ' '.join((args.to or creator(uuid, task_dir)).split())
+    if not to:
+        sys.exit(f"gittw: who added {uuid[:8]} isn't known here; say who reviews it: --to NAME")
+    if to.lower() == me.lower():
+        sys.exit(f"gittw: you added {uuid[:8]} yourself; finish it, or give it to someone: --to NAME")
+    if re.search(r'[\s:"]', to):
+        sys.exit(f"gittw: {to!r} can't be a user's name")
+
+    def write(command, *words):
+        r = subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.confirmation=no', 'rc.verbose=nothing',
+                            uuid, command, *words], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode:
+            sys.exit(f"gittw: task {command} failed: {(r.stderr or r.stdout).strip()}")
+    if args.note:
+        write('annotate', '--', args.note)
+    # one modify: stop, give it back, mark it for review (and the old +review tag goes)
+    write('modify', *(['start:'] if t.get('start') else []), f'user:{to}', f'state:{REVIEW_STATE}',
+          *(['-review'] if 'review' in _list(t, 'tags') else []))
+    print(f"Handed {uuid[:8]} back to {to} for review: {_plain(t.get('description', ''))}")
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(message=None))
+
+
 def cmd_remote(args):
     task_dir = get_task_dir()
     if args.remote_cmd == 'add':
@@ -2462,6 +2510,15 @@ def main():
                          help=f'untouched for more than N days (default: {STALE_DAYS})')
     g_check.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     group_sub.add_parser('leave', help="Stop syncing a group on this station (its tasks stay)").add_argument('name')
+
+    p_back = sub.add_parser('handback', help='Give a shared task back to whoever added it, for review (state:review)',
+                            description='Annotates the note, stops the task, sets user: to whoever added it and '
+                            'state:review, then syncs. The task stays open: task review lists it for them.')
+    p_back.add_argument('task', help='an ID, a UUID or its first 8 characters')
+    p_back.add_argument('note', nargs='?', help='what was done, as an annotation')
+    p_back.add_argument('--to', metavar='NAME', help='who reviews it (default: whoever added it)')
+    p_back.add_argument('--no-sync', action='store_true', help="don't sync afterwards")
+    p_back.set_defaults(func=cmd_handback)
 
     p_remote = sub.add_parser('remote', help='Manage remotes')
     remote_sub = p_remote.add_subparsers(dest='remote_cmd', required=True)
