@@ -17,7 +17,7 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   (0.5.0), or for any filter (0.6.0)
 - **Share some tasks with other people and keep the rest private** (0.9.0): tasks in `group:dev` sync through
   the group's own repo; `user:sam` says whose each is. By hand or by your own rules, with reports: `task share`,
-  `mine`, `others`, `unclaimed`, `review` (0.8.0); `gittw news` tells what others changed since you looked (0.10.0)
+  `mine`, `others`, `unclaimed`, `review` (0.8.0); `gittw news` tells what others changed since you looked (0.10.0), and `gittw handback` gives a task back for review (0.12.0)
 - `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
@@ -573,4 +573,4 @@ Core `init`, `sync`, `push`, `pull`, `status`, and `log` commands work. `tw sync
 - Language: Python 3
 - Requires: Git, Python 3.6+
 - Platforms: Linux, Android (Termux)
-- Version: 0.11.1
+- Version: 0.12.0
