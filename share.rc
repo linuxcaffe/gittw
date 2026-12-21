@@ -13,38 +13,39 @@ uda.user.label = User
 uda.state.type = string
 uda.state.label = State
 
-# task share: everything shared, by group
+# task share: everything shared, by group. The short UUID is the same on every station and for everyone (IDs
+# differ): quote it to the others, and gittw claim, handback and history take it
 report.share.description = Shared tasks, by group and project
-report.share.columns = id,start.age,group,user,project,priority,due,description.count,urgency
-report.share.labels = ID,Active,Group,User,Project,P,Due,Description,Urg
+report.share.columns = id,uuid.short,start.age,group,user,project,priority,due,description.count,urgency
+report.share.labels = ID,UUID,Active,Group,User,Project,P,Due,Description,Urg
 report.share.sort = group+/,project+,urgency-
 report.share.filter = status:pending group.any:
 
 # task mine: shared and yours. Who you are: gittw.user in local.rc (not set: an empty list)
 report.mine.description = Shared tasks that are yours (gittw.user)
-report.mine.columns = id,start.age,group,project,priority,due,description.count,urgency
-report.mine.labels = ID,Active,Group,Project,P,Due,Description,Urg
+report.mine.columns = id,uuid.short,start.age,group,project,priority,due,description.count,urgency
+report.mine.labels = ID,UUID,Active,Group,Project,P,Due,Description,Urg
 report.mine.sort = start-,urgency-
 report.mine.filter = status:pending group.any: ( user == rc.gittw.user )
 
 # task others: shared and someone else's
 report.others.description = Shared tasks that are someone else's
-report.others.columns = id,start.age,user,group,project,priority,due,description.count,urgency
-report.others.labels = ID,Active,User,Group,Project,P,Due,Description,Urg
+report.others.columns = id,uuid.short,start.age,user,group,project,priority,due,description.count,urgency
+report.others.labels = ID,UUID,Active,User,Group,Project,P,Due,Description,Urg
 report.others.sort = user+/,start-,urgency-
 report.others.filter = status:pending group.any: user.any: ( user != rc.gittw.user )
 
 # task unclaimed: shared and nobody's yet. Claim one: gittw claim 42 (or task 42 modify user:sam)
 report.unclaimed.description = Shared tasks nobody has taken
-report.unclaimed.columns = id,group,project,priority,due,description.count,urgency
-report.unclaimed.labels = ID,Group,Project,P,Due,Description,Urg
+report.unclaimed.columns = id,uuid.short,group,project,priority,due,description.count,urgency
+report.unclaimed.labels = ID,UUID,Group,Project,P,Due,Description,Urg
 report.unclaimed.sort = group+/,urgency-
 report.unclaimed.filter = status:pending group.any: user.none:
 
 # task review: shared, finished as far as its user is concerned, and waiting for a second look
 report.review.description = Shared tasks waiting for review (state:review; +review before 0.12.0)
-report.review.columns = id,user,group,project,due,description
-report.review.labels = ID,User,Group,Project,Due,Description
+report.review.columns = id,uuid.short,user,group,project,due,description
+report.review.labels = ID,UUID,User,Group,Project,Due,Description
 report.review.sort = user+/,urgency-
 report.review.filter = status:pending group.any: ( state:review or +review )
 

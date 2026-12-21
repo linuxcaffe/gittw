@@ -140,6 +140,10 @@ user:sam`) shows one person's tasks.
 | `task unclaimed` | shared, with no `user:` yet |
 | `task review` | waiting for review (`state:review`, or the `+review` tag used before 0.12.0) |
 
+Each of them shows a short UUID beside the ID. IDs are numbered per station, so two people's `12` are different
+tasks; the short UUID is the same everywhere. Quote that one to the others: `claim`, `handback` and `history` take
+it too.
+
 ### Syncing a group
 
 ```bash
@@ -374,6 +378,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.13.2 | the share reports show a short UUID, the same for everyone |
 | 0.13.1 | `gittw init` keeps `local.rc` out of git; the README rewritten |
 | 0.13.0 | `gittw claim`: take a shared task, unless it's someone else's |
 | 0.12.0 | `gittw handback` and `state:review`; `state` travels in a group |
@@ -393,4 +398,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.13.1
+- Version: 0.13.2
