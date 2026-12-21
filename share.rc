@@ -34,7 +34,7 @@ report.others.labels = ID,Active,User,Group,Project,P,Due,Description,Urg
 report.others.sort = user+/,start-,urgency-
 report.others.filter = status:pending group.any: user.any: ( user != rc.gittw.user )
 
-# task unclaimed: shared and nobody's yet. Claim one: task 42 modify user:sam
+# task unclaimed: shared and nobody's yet. Claim one: gittw claim 42 (or task 42 modify user:sam)
 report.unclaimed.description = Shared tasks nobody has taken
 report.unclaimed.columns = id,group,project,priority,due,description.count,urgency
 report.unclaimed.labels = ID,Group,Project,P,Due,Description,Urg

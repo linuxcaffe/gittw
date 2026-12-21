@@ -2371,19 +2371,34 @@ def creator(uuid, task_dir):
     return first[-1]['user'] if first else ''
 
 
+def _open_shared_task(what, task_dir, doing):
+    """(uuid, attributes) of the open shared task meant by an ID, a UUID or its first 8 characters; or exit,
+    saying why it can't be `doing`."""
+    uuid = find_task(what, task_dir)
+    t = next((parse_task(l) for f in DATA_FILES for l in _read_lines(task_dir / f)
+              if uuid and f'uuid:"{uuid}"' in l), None)
+    if not t:
+        sys.exit(f"gittw: no task {what!r} here (give an ID, a UUID or its first 8 characters)")
+    if not t.get('group'):
+        sys.exit(f"gittw: {uuid[:8]} isn't shared (it has no group:); {doing} is for a group's tasks")
+    if t.get('status') in FINISHED or t.get('status') == 'recurring':
+        sys.exit(f"gittw: {uuid[:8]} is {t.get('status')}; only an open task can be {doing}")
+    return uuid, t
+
+
+def _task_write(task_dir, uuid, command, *words):
+    """One `task` write to one task, hooks on, as typed by hand."""
+    r = subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.confirmation=no', 'rc.verbose=nothing',
+                        uuid, command, *words], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        sys.exit(f"gittw: task {command} failed: {(r.stderr or r.stdout).strip()}")
+
+
 def cmd_handback(args):
     """Give a shared task back to whoever added it, for review: annotate (the note), stop, user:<them>,
     state:review; then sync. The task stays open: they look, then finish it or send it back."""
     task_dir = get_task_dir()
-    uuid = find_task(args.task, task_dir)
-    t = next((parse_task(l) for f in DATA_FILES for l in _read_lines(task_dir / f)
-              if uuid and f'uuid:"{uuid}"' in l), None)
-    if not t:
-        sys.exit(f"gittw: no task {args.task!r} here (give an ID, a UUID or its first 8 characters)")
-    if not t.get('group'):
-        sys.exit(f"gittw: {uuid[:8]} isn't shared (it has no group:); there's no one to hand it back to")
-    if t.get('status') in FINISHED or t.get('status') == 'recurring':
-        sys.exit(f"gittw: {uuid[:8]} is {t.get('status')}; only an open task can go back for review")
+    uuid, t = _open_shared_task(args.task, task_dir, 'handed back')
     me = user(task_dir)
     to = ' '.join((args.to or creator(uuid, task_dir)).split())
     if not to:
@@ -2392,20 +2407,52 @@ def cmd_handback(args):
         sys.exit(f"gittw: you added {uuid[:8]} yourself; finish it, or give it to someone: --to NAME")
     if re.search(r'[\s:"]', to):
         sys.exit(f"gittw: {to!r} can't be a user's name")
-
-    def write(command, *words):
-        r = subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.confirmation=no', 'rc.verbose=nothing',
-                            uuid, command, *words], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        if r.returncode:
-            sys.exit(f"gittw: task {command} failed: {(r.stderr or r.stdout).strip()}")
     if args.note:
-        write('annotate', '--', args.note)
+        _task_write(task_dir, uuid, 'annotate', '--', args.note)
     # one modify: stop, give it back, mark it for review (and the old +review tag goes)
-    write('modify', *(['start:'] if t.get('start') else []), f'user:{to}', f'state:{REVIEW_STATE}',
-          *(['-review'] if 'review' in _list(t, 'tags') else []))
+    _task_write(task_dir, uuid, 'modify', *(['start:'] if t.get('start') else []), f'user:{to}',
+                f'state:{REVIEW_STATE}', *(['-review'] if 'review' in _list(t, 'tags') else []))
     print(f"Handed {uuid[:8]} back to {to} for review: {_plain(t.get('description', ''))}")
     if not args.no_sync:
         cmd_sync(argparse.Namespace(message=None))
+
+
+STARTED_STATE = 'started'                # state:started, as tw-web's Kanban lane: it starts what goes in
+
+
+def cmd_claim(args):
+    """Take a shared task: sync (to see who has it now), refuse one that's someone else's, then user:<me>,
+    start and state:started; sync again, and say so if someone else claimed it in the meantime."""
+    task_dir = get_task_dir()
+    me = user(task_dir)
+    if not me:
+        sys.exit('gittw: say who you are first: gittw.user = yourname, in ~/.task/local.rc')
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(message=None))
+    uuid, t = _open_shared_task(args.task, task_dir, 'claimed')
+    title = _plain(t.get('description', ''))
+    who = _plain(t.get('user', ''))
+    if who and who.lower() != me.lower():
+        sys.exit(f"gittw: {uuid[:8]} is {who}'s. Ask them; they can give it up (task {uuid[:8]} modify user:)")
+    mods = [] if who else [f'user:{me}']
+    if not args.no_start:
+        mods += [] if t.get('start') else ['start:now']
+        mods += [] if t.get('state') == STARTED_STATE else [f'state:{STARTED_STATE}']
+    elif t.get('state') == REVIEW_STATE:
+        mods.append('state:')                                  # back in work, not waiting for review
+    mods += ['-review'] if 'review' in _list(t, 'tags') else []
+    if not mods:
+        print(f"{uuid[:8]} is already yours{'' if args.no_start else ', and started'}: {title}")
+        return
+    _task_write(task_dir, uuid, 'modify', *mods)
+    print(f"Claimed {uuid[:8]}{'' if args.no_start else ' and started it'}: {title}")
+    if args.no_sync:
+        return
+    cmd_sync(argparse.Namespace(message=None))
+    _, now = _open_shared_task(uuid, task_dir, 'claimed')
+    if _plain(now.get('user', '')).lower() != me.lower():
+        sys.exit(f"gittw: {_plain(now.get('user', '')) or 'someone'} changed {uuid[:8]} at the same time, "
+                 f"and theirs came later: it's not yours. task {uuid[:8]} info shows what it is now")
 
 
 def cmd_remote(args):
@@ -2519,6 +2566,14 @@ def main():
     p_back.add_argument('--to', metavar='NAME', help='who reviews it (default: whoever added it)')
     p_back.add_argument('--no-sync', action='store_true', help="don't sync afterwards")
     p_back.set_defaults(func=cmd_handback)
+
+    p_claim = sub.add_parser('claim', help="Take a shared task: user: you, started (state:started); not someone else's",
+                             description="Syncs, refuses a task that's someone else's, sets user: to you, starts it "
+                             "and sets state:started, then syncs again and says if someone else claimed it meanwhile.")
+    p_claim.add_argument('task', help='an ID, a UUID or its first 8 characters')
+    p_claim.add_argument('--no-start', action='store_true', help="only take it (user:); don't start it")
+    p_claim.add_argument('--no-sync', action='store_true', help="don't sync before and after")
+    p_claim.set_defaults(func=cmd_claim)
 
     p_remote = sub.add_parser('remote', help='Manage remotes')
     remote_sub = p_remote.add_subparsers(dest='remote_cmd', required=True)

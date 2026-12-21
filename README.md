@@ -17,7 +17,7 @@ Git-based sync for Taskwarrior — keep your task database backed up and in sync
   (0.5.0), or for any filter (0.6.0)
 - **Share some tasks with other people and keep the rest private** (0.9.0): tasks in `group:dev` sync through
   the group's own repo; `user:sam` says whose each is. By hand or by your own rules, with reports: `task share`,
-  `mine`, `others`, `unclaimed`, `review` (0.8.0); `gittw news` tells what others changed since you looked (0.10.0), and `gittw handback` gives a task back for review (0.12.0)
+  `mine`, `others`, `unclaimed`, `review` (0.8.0); `gittw news` tells what others changed since you looked (0.10.0), and `gittw claim` takes one (0.13.0) and `gittw handback` gives it back for review (0.12.0)
 - `gittw sync` warns when this station's clock is clearly off (0.5.0)
 - `gittw sync` runs Taskwarrior's gc once, right after pulling, so a station with `gc=off` keeps stable
   IDs and never moves tasks between files on a mere read (0.3.0)
@@ -215,6 +215,16 @@ you put in the group goes at the next sync, and `sync` says how many are newly s
 - A hook that allows one active task at a time (`stop-started`) stops the others' too: don't use it with groups.
 - The group's copy here is in `~/.task/.git/gittw-groups/`. A station can be in groups without a repo of its own
   anywhere else: `gittw init`, then `join`.
+
+**Claiming a task** (0.13.0) — take a shared task to work on:
+
+```bash
+gittw claim 42          # an ID, a UUID or its first 8 characters
+```
+
+It syncs first, to see who has it now, and refuses one that's someone else's. Then it sets `user:` to you,
+starts it and sets `state:started` (tw-web's Started lane), and syncs again. If someone claimed it in between and
+their change came later, it's theirs, and `claim` says so. `--no-start` only takes it; `--no-sync` doesn't sync.
 
 **Handing a task back** (0.12.0) — when you've done a shared task someone else added, give it back for review:
 
