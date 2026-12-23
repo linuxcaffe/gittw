@@ -1552,6 +1552,21 @@ def events_after_pull(task_dir):
     return []
 
 
+def alarms_after_pull(task_dir):
+    """tw-alarms: set or cancel what the pulled tasks changed, now rather than at its next regular
+    check (on a phone 15 minutes or more). `arm` doesn't wait for anything to ring. Nothing when it
+    isn't installed; a station that rings nothing (alarm.clock = off) does nothing itself."""
+    al = task_dir / 'scripts' / 'alarms'
+    if not os.access(al, os.X_OK):
+        return []
+    try:
+        r = subprocess.run([str(al), 'arm'], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=dict(os.environ, TW_TASK_DIR=str(task_dir)))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"gittw: alarms arm failed: {e}"]
+    return [f"gittw: alarms arm failed: {(r.stderr or r.stdout).strip()[-300:]}"] if r.returncode else []
+
+
 def after_pull(task_dir, before=None):
     notes = settle_across_files(task_dir, before)
     notes += dedupe_across_files(task_dir)
@@ -1559,6 +1574,7 @@ def after_pull(task_dir, before=None):
     notes += gc_at_sync(task_dir)
     notes += recurrence_report(task_dir)
     _commit_pending(task_dir, 'gittw: after pull (gc, duplicates)')
+    notes += alarms_after_pull(task_dir)     # last: the tasks are as they will stay
     return notes
 
 

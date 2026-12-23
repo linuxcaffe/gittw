@@ -661,6 +661,25 @@ def test_after_a_pull_events_rebuilds_its_files_offline(stations):
     assert calls and calls[-1] == f'{b.path} refresh --no-fetch'
 
 
+@pytest.mark.parametrize('works', [True, False])
+def test_after_a_pull_alarms_are_brought_in_line(stations, works):
+    a, b = stations
+    (b.path / 'scripts').mkdir(exist_ok=True)
+    al = b.path / 'scripts' / 'alarms'
+    calls = b.path.parent / 'alarms-calls'
+    al.write_text(f'#!/bin/sh\necho "$TW_TASK_DIR $*" >> {calls}\n' + ('' if works else 'echo no timer >&2; exit 1\n'))
+    al.chmod(0o755)
+    _commit(b, 'alarms'); b.gittw('sync'); a.gittw('sync')
+    calls.unlink(missing_ok=True)
+    (a.path / 'config').mkdir(exist_ok=True)
+    (a.path / 'config' / 'x.rc').write_text('# x\n')
+    _commit(a, 'x'); a.gittw('sync')
+    r = b.gittw('sync')
+    assert calls.read_text().splitlines()[-1] == f'{b.path} arm'
+    assert 'Sync complete' in r.stdout
+    assert ('alarms arm failed: no timer' in r.stdout + r.stderr) != works
+
+
 def test_an_events_without_no_fetch_is_left_alone(stations):
     a, b = stations
     (b.path / 'scripts').mkdir(exist_ok=True)
