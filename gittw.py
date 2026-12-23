@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.13.2'
+__version__ = '0.13.3'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -243,29 +243,32 @@ def by(who, where):
 
 
 def _commit_pending(task_dir, message=None, trailers=None):
-    """Stage and commit any pending changes. Returns True if a commit was made."""
-    result = subprocess.run(
-        ['git', '-C', str(task_dir), 'status', '--porcelain'],
-        capture_output=True, text=True
-    )
-    if not result.stdout.strip():
-        return False
-    if message is None:
-        n = len(result.stdout.strip().splitlines())
+    """Stage and commit any pending changes. Returns True if a commit was made. The on-exit hook may be
+    committing at the same moment: then git finds its lock taken, or nothing left to commit; look again."""
+    q = lambda *a: subprocess.run(['git', '-C', str(task_dir), *a], capture_output=True, text=True,
+                                  env={**os.environ, 'LC_ALL': 'C'})
+    for attempt in range(10):
+        if attempt:
+            time.sleep(0.3)
+        changed = q('status', '--porcelain').stdout.strip()
+        if not changed:
+            return False
+        n = len(changed.splitlines())
         now = datetime.now().strftime('%Y-%m-%d %H:%M')
-        message = f'gittw: {now} ({n} file{"s" if n != 1 else ""} changed)'
-    subprocess.run(['git', '-C', str(task_dir), 'add', '-A'], check=True)
-    r = subprocess.run(['git', '-C', str(task_dir), 'commit', '-q', '-m',
-                        with_station(message, task_dir, trailers)],
-                       capture_output=True, text=True)
-    if r.returncode:
+        text = message or f'gittw: {now} ({n} file{"s" if n != 1 else ""} changed)'
+        r = q('add', '-A')
+        if r.returncode == 0:
+            r = q('commit', '-q', '-m', with_station(text, task_dir, trailers))
+        if r.returncode == 0:
+            return True
         err = (r.stderr or r.stdout).strip()
-        if 'user.email' in err or 'user.name' in err or 'who you are' in err:
-            sys.exit(f"gittw: git can't commit on this station: it has no name and email. Set them for "
-                     f"{task_dir}:\n  git -C {task_dir} config user.name 'Your Name'\n"
-                     f"  git -C {task_dir} config user.email you@example.com")
-        sys.exit(f"gittw: git commit failed: {err}")
-    return True
+        if not re.search(r"\.lock'|cannot lock ref|nothing to commit|nothing added to commit", err):
+            break
+    if 'user.email' in err or 'user.name' in err or 'who you are' in err:
+        sys.exit(f"gittw: git can't commit on this station: it has no name and email. Set them for "
+                 f"{task_dir}:\n  git -C {task_dir} config user.name 'Your Name'\n"
+                 f"  git -C {task_dir} config user.email you@example.com")
+    sys.exit(f"gittw: git commit failed: {err}")
 
 
 def _adopt_existing_repo(task_dir, remote):
@@ -992,83 +995,207 @@ def _stopped(signum, frame):
     raise _Stopped(signum)
 
 
+PULL_DIR = 'gittw-pull'            # in the git dir: the folder a pull merges in
+
+
+def _git_dir(task_dir):
+    path = Path(git(['rev-parse', '--git-dir'], task_dir=task_dir, capture=True).stdout.strip())
+    return path if path.is_absolute() else task_dir / path
+
+
+def _remove_pull_dir(task_dir):
+    aside = _git_dir(task_dir) / PULL_DIR
+    if aside.exists():
+        git(['worktree', 'remove', '--force', str(aside)], task_dir=task_dir, check=False, capture=True)
+        shutil.rmtree(aside, ignore_errors=True)
+    git(['worktree', 'prune'], task_dir=task_dir, check=False, capture=True)
+
+
 def _pull_rebase(task_dir, quiet=True):
-    """_pull_rebase_once, undone if a signal stops it: a hangup (the terminal that started gittw, or
-    the server that runs it, closed), a terminate or an interrupt. Otherwise git, killed along with
-    gittw, leaves the repo stopped mid-rebase and every later sync refuses (s5, 2026-10-30: tw-web's
-    auto-sync got SIGHUP). SIGKILL can't be caught: a caller's timeout should send SIGTERM first."""
+    """Fetch, and put this station's commits on top of the others'. Returns the commit this station
+    was at. A signal (a hangup: the terminal or server that started gittw closed; a terminate; an
+    interrupt) stops it cleanly: the merge happens in a folder of its own, which is removed (s5,
+    2026-10-30: tw-web's auto-sync got SIGHUP). SIGKILL can't be caught: the next pull removes it."""
     names = ('SIGHUP', 'SIGTERM', 'SIGINT')
     sigs = [getattr(signal, n) for n in names if hasattr(signal, n)]
     old = {s: signal.signal(s, _stopped) for s in sigs}
     try:
-        _pull_rebase_once(task_dir, quiet)
+        return _pull_rebase_once(task_dir, quiet)
     except _Stopped as e:
         for s in sigs:
             signal.signal(s, signal.SIG_IGN)          # the clean-up isn't stopped in turn
-        undone = _rebase_stopped(task_dir)
-        if undone:
-            git(['rebase', '--abort'], task_dir=task_dir, check=False, capture=True)
-        name = signal.Signals(e.args[0]).name
-        if _rebase_stopped(task_dir):
-            print(f"gittw: stopped by {name} during the pull, and the rebase couldn't be undone.\n"
-                  f"  See git -C {task_dir} status", file=sys.stderr)
-        else:
-            print(f"gittw: stopped by {name} during the pull; "
-                  f"{'undone' if undone else 'nothing to undo'}, your local commits stay.", file=sys.stderr)
+        undone = (_git_dir(task_dir) / PULL_DIR).exists()
+        print(f"gittw: stopped by {signal.Signals(e.args[0]).name} during the pull; "
+              f"{'undone' if undone else 'nothing to undo'}, your local commits stay.", file=sys.stderr)
         sys.exit(128 + e.args[0])
     finally:
+        for s in sigs:
+            signal.signal(s, signal.SIG_IGN)
+        _remove_pull_dir(task_dir)
         for s, h in old.items():
             signal.signal(s, h)
 
 
 def _pull_rebase_once(task_dir, quiet=True):
-    """pull --rebase. A conflict over a KEEP_WHEN_UNTRACKED file the other stations stopped tracking
-    is settled their way (untracked), and this station's copy put back. Any other conflict the merge
-    driver can't settle is undone, so the repo is back on its branch with its own commits, and the
-    files are named: never left stopped mid-rebase."""
+    """The live files may change at any moment: every `task` command writes them, and its on-exit hook
+    commits. So the slow parts leave them alone: the download only fetches, and the merge has its own
+    folder. Then the result is swapped in at once, unless something changed meanwhile: that is
+    committed, and merged again. (`git pull --rebase` took the hook's commit for its own doing and put
+    the files back to it, losing what was written after: yoga, 2026-12-23.)"""
+    q = lambda *a: git(list(a), task_dir=task_dir, check=False, capture=True)
+    _remove_pull_dir(task_dir)                        # left by a killed pull
+    r = _network_retry(lambda: q('fetch', *(['-q'] if quiet else [])))
+    if r.returncode == 0:
+        r = q('rev-parse', '--verify', '@{u}')
+    if r.returncode:
+        print((r.stderr or r.stdout).strip(), file=sys.stderr)
+        sys.exit(r.returncode)
+    upstream = r.stdout.strip()
+
+    for attempt in range(8):
+        _commit_pending(task_dir, 'gittw: changed during a sync' if attempt else None)
+        head = _head(task_dir)
+        base = q('merge-base', head, upstream).stdout.strip()
+        if base == upstream:
+            return head                               # nothing new from the others
+        new = upstream if base == head else _merge_aside(task_dir, head, upstream)
+        r = _swap_in(task_dir, head, new)
+        if r.returncode == 0:
+            return head
+        time.sleep(0.5)
+    print(f"gittw: {task_dir} keeps changing, so what was pulled isn't in yet; nothing is lost. "
+          f"Sync again when it's quiet.\n{(r.stderr or r.stdout).strip()}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _swap_in(task_dir, head, new):
+    """The live files and the branch from commit head to new, as one step: git's index lock is held, so
+    no hook can commit in between (its commit would hold the others' changes as this station's own, and
+    conflict with them ever after). Refused, with nothing changed, when a file that differs between the
+    two was changed since, or head isn't the last commit any more."""
+    q = lambda *a, **kw: subprocess.run(['git', '-C', str(task_dir), *a], capture_output=True, text=True, **kw)
+    refused = lambda why: subprocess.CompletedProcess([], 1, '', why)
     keep = {rel: (task_dir / rel).read_bytes() for rel in KEEP_WHEN_UNTRACKED if (task_dir / rel).is_file()}
-    tracked_before = {rel for rel in keep if git(['ls-files', '--error-unmatch', rel], task_dir=task_dir,
-                                                 check=False, capture=True).returncode == 0}
-    r = _network_retry(lambda: git(['pull', '--rebase'] + (['-q'] if quiet else []), task_dir=task_dir,
-                                   check=False, capture=True))
-    conflicted = []
-    while r.returncode != 0 and _rebase_stopped(task_dir):
-        conflicted = git(['diff', '--name-only', '--diff-filter=U'], task_dir=task_dir,
-                         capture=True, check=False).stdout.split()
-        # mid-rebase, HEAD is the upstream side: a file it lacks is one the others stopped tracking
-        upstream_has = lambda rel: git(['cat-file', '-e', f'HEAD:{rel}'], task_dir=task_dir,
-                                       check=False, capture=True).returncode == 0
-        if not conflicted or any(rel not in keep or upstream_has(rel) for rel in conflicted):
-            break
-        git(['rm', '-q', '--cached', '--'] + conflicted, task_dir=task_dir, check=False, capture=True)
-        staged = git(['diff', '--cached', '--quiet'], task_dir=task_dir, check=False).returncode != 0
-        r = subprocess.run(['git', '-C', str(task_dir), 'rebase', '--continue' if staged else '--skip'],
-                           capture_output=True, text=True, env={**os.environ, 'GIT_EDITOR': 'true'})
-        print(f"The other stations stopped tracking {', '.join(conflicted)}; so does this one, keeping its copy.")
+    tracked = lambda rel: q('ls-files', '--error-unmatch', rel).returncode == 0
+    tracked_before = {rel for rel in keep if tracked(rel)}
+    index, lock, ours = (_git_dir(task_dir) / n for n in ('index', 'index.lock', 'gittw-index'))
+    env = {**os.environ, 'GIT_INDEX_FILE': str(ours)}     # git's own lock is then on this copy
+    idle = _wait_for_task()
+
+    # A signal waits until this is done: it takes a moment
+    sigs = {getattr(signal, n) for n in ('SIGHUP', 'SIGTERM', 'SIGINT') if hasattr(signal, n)}
+    signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        except FileExistsError:
+            return refused(f'{lock} exists: another git command is running')
+        try:
+            if _head(task_dir) != head:
+                return refused('a commit was made meanwhile')
+            if idle and _task_running():
+                return refused('a task command is running')
+            shutil.copy2(index, ours)
+            q('update-index', '-q', '--refresh', env=env)
+            r = q('read-tree', '-m', '-u', '--exclude-per-directory=.gitignore', head, new, env=env)
+            if r.returncode:
+                return r
+            r = q('update-ref', '-m', 'gittw: pull', 'HEAD', new, head)
+            if r.returncode:                              # a commit that was already under way: put it back
+                q('read-tree', '-m', '-u', new, head, env=env)
+                return r
+            os.replace(ours, index)
+        finally:
+            lock.unlink(missing_ok=True)
+            ours.unlink(missing_ok=True)
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+
     for rel, data in keep.items():
-        tracked = git(['ls-files', '--error-unmatch', rel], task_dir=task_dir, check=False, capture=True).returncode == 0
-        if tracked and rel not in tracked_before and (task_dir / rel).is_file() \
+        if tracked(rel) and rel not in tracked_before and (task_dir / rel).is_file() \
                 and (task_dir / rel).read_bytes() != data:
-            kept = Path(git(['rev-parse', '--git-dir'], task_dir=task_dir, capture=True).stdout.strip())
-            kept = (kept if kept.is_absolute() else task_dir / kept) / 'gittw-kept' / rel
+            kept = _git_dir(task_dir) / 'gittw-kept' / rel
             kept.parent.mkdir(parents=True, exist_ok=True)
             kept.write_bytes(data)
             print(f"The other stations track {rel} again; this station takes theirs "
                   f"(its own copy is in {kept}).")
-        if not tracked and not (task_dir / rel).exists():
+        if not tracked(rel) and not (task_dir / rel).exists():
             (task_dir / rel).parent.mkdir(parents=True, exist_ok=True)   # git removes a folder it emptied
             (task_dir / rel).write_bytes(data)
+    return r
+
+
+def _merge_aside(task_dir, head, upstream):
+    """Rebase head onto upstream in a folder of its own; returns the resulting commit. A conflict over
+    a KEEP_WHEN_UNTRACKED file the other stations stopped tracking is settled their way (untracked).
+    Any other the merge driver can't settle ends the sync, naming the files: nothing here changed."""
+    aside = _git_dir(task_dir) / PULL_DIR
+    # Encrypted files stay as they're stored: git-crypt 0.6 doesn't find its key from here
+    plain = [x for k in ('clean', 'smudge') for x in ('-c', f'filter.git-crypt.{k}=cat')]
+    env = {**os.environ, 'GIT_EDITOR': 'true'}
+    q = lambda *a: subprocess.run(['git', '-C', str(aside), *plain, *a], capture_output=True, text=True, env=env)
+    r = git([*plain, 'worktree', 'add', '-q', '--detach', str(aside), head], task_dir=task_dir,
+            check=False, capture=True)
     if r.returncode == 0:
-        return
-    if _rebase_stopped(task_dir):
-        git(['rebase', '--abort'], task_dir=task_dir, check=False, capture=True)
-        print(f"gittw: the pull conflicted in {', '.join(conflicted) or 'a file'}, which gittw can't merge; "
-              f"undone, nothing here changed (your local commits stay).\n"
-              f"  To settle it by hand: git -C {task_dir} pull --rebase, fix those files, git add them, "
-              f"git rebase --continue", file=sys.stderr)
-        sys.exit(1)
-    print((r.stderr or r.stdout).strip(), file=sys.stderr)
-    sys.exit(r.returncode)
+        r = q('rebase', '-q', upstream)
+    conflicted = []
+    while r.returncode and _rebase_stopped(aside):
+        conflicted = q('diff', '--name-only', '--diff-filter=U').stdout.split()
+        # mid-rebase, HEAD is the upstream side: a file it lacks is one the others stopped tracking
+        if not conflicted or any(rel not in KEEP_WHEN_UNTRACKED or q('cat-file', '-e', f'HEAD:{rel}').returncode == 0
+                                 for rel in conflicted):
+            break
+        q('rm', '-q', '--cached', '--', *conflicted)
+        for rel in conflicted:
+            (aside / rel).unlink(missing_ok=True)
+        staged = q('diff', '--cached', '--quiet').returncode != 0
+        r = q('rebase', '--continue' if staged else '--skip')
+        print(f"The other stations stopped tracking {', '.join(conflicted)}; so does this one, keeping its copy.")
+    if r.returncode:
+        if _rebase_stopped(aside):
+            print(f"gittw: the pull conflicted in {', '.join(conflicted) or 'a file'}, which gittw can't merge; "
+                  f"undone, nothing here changed (your local commits stay).\n"
+                  f"  To settle it by hand: git -C {task_dir} pull --rebase, fix those files, git add them, "
+                  f"git rebase --continue", file=sys.stderr)
+            sys.exit(1)
+        print((r.stderr or r.stdout).strip(), file=sys.stderr)
+        sys.exit(r.returncode)
+    new = _head(aside)
+    _remove_pull_dir(task_dir)
+    return new
+
+
+def _task_running():
+    """Whether a `task` of this user runs, not counting one that gittw itself was started from."""
+    ours, pid = set(), os.getpid()
+    stat = lambda pid: Path(f'/proc/{pid}/stat').read_text().rpartition(')')
+    try:
+        while pid > 1:
+            ours.add(pid)
+            pid = int(stat(pid)[2].split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    for d in Path('/proc').glob('[0-9]*'):
+        try:
+            if d.stat().st_uid == os.getuid() and int(d.name) not in ours:
+                head, _, rest = stat(d.name)
+                if head.partition('(')[2] == 'task' and rest.split()[0] != 'Z':
+                    return True
+        except (OSError, IndexError):
+            pass
+    return False
+
+
+def _wait_for_task(limit=10):
+    """Wait until no `task` runs: one reads the files, runs its hooks, and writes them back whole, which
+    would undo a change made in between. True when none does; False after limit seconds (a `task edit`
+    can stay open for hours)."""
+    until = time.monotonic() + limit
+    while _task_running():
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _head(task_dir):
@@ -1081,8 +1208,7 @@ def cmd_pull(args):
     committed = _commit_pending(task_dir)
     if committed:
         print("Committed local changes before pull.")
-    before = _head(task_dir)
-    _pull_rebase(task_dir, quiet=False)
+    before = _pull_rebase(task_dir, quiet=False)
     notes = settle_across_files(task_dir, before)     # now: a later sync no longer knows the ancestor
     for note in notes:
         print(note)
@@ -1158,7 +1284,7 @@ def cmd_sync(args):
     before = _head(task_dir)
     if not alone:
         print("Pulling...")
-        _pull_rebase(task_dir)
+        before = _pull_rebase(task_dir)
 
     for note in after_pull(task_dir, before) + clock_notes(task_dir, before):
         print(note)
@@ -1496,7 +1622,7 @@ def cmd_merge_data(args):
     _write_lines(args.ours, result)
     if notes:
         try:
-            gd = subprocess.run(['git', 'rev-parse', '--git-dir'], capture_output=True, text=True).stdout.strip()
+            gd = subprocess.run(['git', 'rev-parse', '--git-common-dir'], capture_output=True, text=True).stdout.strip()
             with open(Path(gd or '.git') / 'gittw-merge.log', 'a') as f:
                 stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 for n in notes:

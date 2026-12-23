@@ -297,15 +297,16 @@ def test_a_sync_stopped_mid_pull_undoes_the_rebase(stations, sig):
     p = subprocess.Popen([sys.executable, str(GITTW), 'sync'], env=b.env, start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     for _ in range(100):
-        if in_rebase(b):
+        if (b.path / '.git' / 'gittw-pull').exists():
             break
         time.sleep(0.1)
-    assert in_rebase(b), 'the pull never got as far as the rebase'
+    assert (b.path / '.git' / 'gittw-pull').exists(), 'the pull never got as far as the merge'
     time.sleep(0.5)                       # the slow driver is running
     os.killpg(p.pid, sig)
     out, err = p.communicate(timeout=20)
     assert p.returncode != 0
     assert not in_rebase(b), 'left stopped mid-rebase: ' + err
+    assert not (b.path / '.git' / 'gittw-pull').exists() and 'gittw-pull' not in b.git('worktree', 'list')
     assert 'stopped' in err and 'undone' in err, err
     assert b.git('symbolic-ref', '--short', 'HEAD').strip() == 'master'
     assert (b.path / 'notes.txt').read_text() == 'from b\n'
@@ -313,6 +314,155 @@ def test_a_sync_stopped_mid_pull_undoes_the_rebase(stations, sig):
     b.git('config', '--unset', 'merge.slow.driver')
     (b.path / '.git' / 'info' / 'attributes').write_text('')
     assert b.gittw('sync', ok=False).returncode != 0, 'notes.txt still conflicts, but the sync runs again'
+
+
+# ── Edits made while a sync runs (yoga, 2026-12-23: a recurring task's new date was lost) ──
+
+def start_sync(st):
+    return subprocess.Popen([sys.executable, str(GITTW), 'sync'], env=st.env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def slow_download(st, tmp_path):
+    script = tmp_path / 'slow-upload-pack'
+    script.write_text(f'#!/bin/sh\ntouch {tmp_path}/downloading\nsleep 2\nexec git-upload-pack "$@"\n')
+    script.chmod(0o755)
+    st.git('config', 'remote.origin.uploadpack', str(script))
+
+
+def wait_for(path):
+    for _ in range(200):
+        if path.exists():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f'{path} never appeared')
+
+
+@pytest.mark.parametrize('incoming', [True, False])
+@pytest.mark.parametrize('b_ahead', [True, False])
+def test_edits_made_during_the_download_are_kept(stations, tmp_path, incoming, b_ahead):
+    """The on-exit hook commits one edit, another hook's edit follows. git pull took the commit for
+    its own doing ("fetch updated the current branch head") and put the files back to it."""
+    a, b = stations
+    a.task('add', '--', 'finished')          # both data files exist, as on any real station
+    a.task('finished', 'done')
+    a.gittw('sync')
+    b.gittw('sync')
+    assert (b.path / 'completed.data').exists()
+    if incoming:
+        a.task('add', '--', 'from a')
+        a.gittw('sync')
+    if b_ahead:
+        b.task('add', '--', 'before')
+    slow_download(b, tmp_path)
+    p = start_sync(b)
+    wait_for(tmp_path / 'downloading')
+    b.task('seed', 'modify', 'project:committed')
+    b.git('add', '-A')
+    b.git('commit', '-qm', 'task: seed task')
+    b.task('seed', 'modify', 'priority:H')
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, out + err
+    [seed] = b.tasks('seed')
+    assert (seed.get('project'), seed.get('priority')) == ('committed', 'H')
+    a.gittw('sync')
+    [seed] = a.tasks('seed')
+    assert (seed.get('project'), seed.get('priority')) == ('committed', 'H'), "and it's pushed"
+    assert a.descriptions() == b.descriptions()
+    assert ('from a' in b.descriptions(), 'before' in a.descriptions()) == (incoming, b_ahead)
+
+
+@pytest.mark.parametrize('merges', [True, False])
+def test_edits_made_during_the_merge_are_kept(stations, tmp_path, merges):
+    """The merge happens beside the live files; when it can't be done, they aren't touched at all"""
+    a, b = stations
+    (a.path / 'notes.txt').write_text('base\n')
+    a.git('add', 'notes.txt')
+    a.git('commit', '-qm', 'notes')
+    a.gittw('sync')
+    b.gittw('sync')
+    (a.path / 'notes.txt').write_text('from a\n')
+    a.gittw('sync')
+    (b.path / 'notes.txt').write_text('from b\n')
+    (b.path / '.git' / 'info').mkdir(exist_ok=True)
+    (b.path / '.git' / 'info' / 'attributes').write_text('notes.txt merge=slow\n')
+    b.git('config', 'merge.slow.driver', f'touch {tmp_path}/merging; sleep 2; exit {0 if merges else 1}')
+    p = start_sync(b)
+    wait_for(tmp_path / 'merging')
+    assert not in_rebase(b)
+    b.task('add', '--', 'meanwhile')
+    out, err = p.communicate(timeout=60)
+    assert (p.returncode == 0) == merges, out + err
+    assert 'meanwhile' in b.descriptions()
+    assert not (b.path / '.git' / 'gittw-pull').exists()
+    if merges:
+        a.gittw('sync')
+        assert 'meanwhile' in a.descriptions()
+
+
+def test_no_commit_gets_between_the_files_and_the_branch(stations, tmp_path, monkeypatch):
+    """A hook that commits when the pulled files are in place but the branch hasn't moved would commit
+    them as this station's own changes: later pulls of the same file then conflict, for good"""
+    a, b = stations
+    (a.path / 'zz.txt').write_text('1\n')
+    a.gittw('sync')
+    b.gittw('sync')
+    a.gittw('sync')
+    (a.path / 'zz.txt').write_text('2\n')
+    a.gittw('sync')
+    b.git('fetch', '-q')
+    # a git that lets the hook in just before the branch moves
+    real, bindir = shutil.which('git'), tmp_path / 'bin'
+    bindir.mkdir()
+    (bindir / 'git').write_text(f'''#!/bin/sh
+case "$*" in *"update-ref -m gittw: pull"*)
+  touch {tmp_path}/between
+  echo x > {b.path}/hook.txt
+  {real} -C {b.path} add -A; {real} -C {b.path} commit -qm "task: meanwhile";;
+esac
+exec {real} "$@"
+''')
+    (bindir / 'git').chmod(0o755)
+    for k, v in b.env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv('PATH', f"{bindir}:{b.env['PATH']}")
+    head, new = (b.git('rev-parse', r).strip() for r in ('HEAD', '@{u}'))
+    r = gittw._swap_in(b.path, head, new)
+    assert (tmp_path / 'between').exists()
+    assert 'zz.txt' not in b.git('log', '--format=', '--name-only', f'{new}..HEAD')
+    assert r.returncode == 0 and b.git('rev-parse', 'HEAD').strip() == new
+    assert b.git('status', '--porcelain').split() == ['??', 'hook.txt'], 'the edit waits for the next commit'
+    assert not (b.path / '.git' / 'index.lock').exists()
+
+
+def test_a_commit_waits_for_the_hooks_own(stations):
+    """The on-exit hook is committing at that moment: git's lock is taken"""
+    a, _ = stations
+    a.task('add', '--', 'new')
+    lock = a.path / '.git' / 'index.lock'
+    lock.touch()
+    p = start_sync(a)
+    time.sleep(1)
+    lock.unlink()
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, out + err
+    assert a.git('status', '--porcelain') == ''
+
+
+def test_a_running_task_is_waited_for(tmp_path):
+    """task reads its files, runs hooks, and writes them back whole: swapped in between, the pulled
+    changes would be undone"""
+    assert gittw._wait_for_task(limit=0.2) in (True, False)
+    fake = tmp_path / 'task'
+    shutil.copy(shutil.which('sleep'), fake)
+    p = subprocess.Popen([str(fake), '1'])
+    try:
+        time.sleep(0.2)
+        assert gittw._wait_for_task(limit=0.1) is False, 'still running: go on after a while'
+        assert gittw._wait_for_task(limit=5) is True
+        assert p.poll() is not None or not Path(f'/proc/{p.pid}/cmdline').read_text()
+    finally:
+        p.wait()
 
 
 @pytest.mark.parametrize('b_changed_it', [True, False])

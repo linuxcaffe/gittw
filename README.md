@@ -65,6 +65,7 @@ gittw status      # what's uncommitted, what's incoming and from which station, 
 - **Safe to interrupt:** a sync that's cut off (a closed terminal, a dropped network) undoes its pull, and a
   dropped connection is tried again. A conflict gittw can't merge (another file both sides changed) undoes the
   pull and names the file.
+- **Safe to work during:** tasks you change while a sync runs are kept, and go out with it or with the next one.
 - **Clock check:** where two stations change the same field the later time wins, so `sync` warns when this
   station's clock is more than a minute off.
 - **Undo:** `gittw undo` lists recent commits and restores `~/.task` to one of them, as a new commit: nothing
@@ -281,9 +282,14 @@ Each decision goes to `.git/gittw-merge.log`. After the pull, `sync` does the sa
 different files (finished on one, edited on the other), drops a task left in both files (keeping the newer copy),
 and reports a recurring template that ended up with two pending instances: which to keep is yours to decide.
 
+**A pull leaves your files alone until the last moment.** It fetches, merges in a folder of its own
+(`.git/gittw-pull`), waits for a running `task` to finish (10 seconds at most), and then puts the result in place in
+one step, holding git's lock so that no hook commits halfway. If a task changed meanwhile, that change is committed and merged first. Up to 0.13.2 `git pull` worked on
+the live files, and an edit made during a slow download could be lost.
+
 **Pulls that can't finish are undone.** A conflict gittw can't merge (a file other than the task data that both
-sides changed), or a hangup, terminate or interrupt during the pull, undoes the rebase: the repo is back on its
-branch with its own commits, and the error names what conflicted. A sync refuses to start while a rebase is
+sides changed), or a hangup, terminate or interrupt during the pull, removes that folder: your files and
+commits are as they were, and the error names what conflicted. A sync refuses to start while a rebase is
 stopped, and says how to finish or undo it. A SIGKILL can't be caught: a caller's timeout should send SIGTERM
 first. A pull or push that fails with a dropped connection is tried twice more, after 3 and 10 seconds.
 
@@ -378,6 +384,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.13.3 | tasks changed while a sync runs are no longer lost; a commit waits for the hook's own |
 | 0.13.2 | the share reports show a short UUID, the same for everyone |
 | 0.13.1 | `gittw init` keeps `local.rc` out of git; the README rewritten |
 | 0.13.0 | `gittw claim`: take a shared task, unless it's someone else's |
@@ -398,4 +405,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.13.2
+- Version: 0.13.3
