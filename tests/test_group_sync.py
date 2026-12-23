@@ -150,8 +150,12 @@ def test_private_tag_and_recurring_templates_never_go(two, remote):
     djp.task('add', 'template', 'group:dev', 'due:tomorrow', 'recur:weekly')
     djp.sync()
     sam.sync()
-    assert 'secret' not in in_remote(remote) and 'template' not in in_remote(remote)
-    assert sam.open() == ["sam's own", 'shared']
+    # By UUID: Taskwarrior 2.7 makes the first instance at once, and an instance is shared as any task
+    lines = (djp.path / 'pending.data').read_text().splitlines()
+    home = [l.split(' uuid:"')[1][:36] for l in lines if 'description:"secret"' in l or 'status:"recurring"' in l]
+    assert len(home) == 2 and not any(u in in_remote(remote) for u in home)
+    assert 'secret' not in in_remote(remote)
+    assert [d for d in sam.open() if d != 'template'] == ["sam's own", 'shared']
 
 
 def test_a_dependency_on_a_private_task_stays_here(two, remote):
