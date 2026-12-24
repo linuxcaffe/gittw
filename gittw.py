@@ -30,6 +30,9 @@ import sys
 from collections import Counter
 from pathlib import Path
 from datetime import datetime
+import calendar
+import functools
+import json
 import re
 import time
 import shlex
@@ -38,7 +41,7 @@ import shutil
 import socket
 import subprocess
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Debug configuration (default 0, triggered by tw --debug=2)
 DEBUG_MODE = 0
@@ -503,6 +506,7 @@ def cmd_log(args):
 
 # ── one task's history ────────────────────────────────────────────────────────
 
+CHANGED_LINE = ('-[', '+[', '-{', '+{')  # a task line in a diff of the data files
 TRAILERS = '%(trailers:key=Station,valueonly,separator=%x2C)%x1f%(trailers:key=User,valueonly,separator=%x2C)'
 # Not told as changes: bookkeeping, and what another attribute already says.
 QUIET = ('modified', 'entry', 'uuid', 'end', 'status', 'start', 'tags', 'depends')
@@ -526,7 +530,7 @@ def task_changes(old, new):
         return ['removed from the data files']
     if old == new:
         return []
-    n, o = parse_task(new), parse_task(old) if old else {}
+    o, n = _parse_alike(old, new) if old else ({}, parse_task(new))
     if n is None or o is None:
         return ["changed (a line gittw can't read)"]
     if not old:
@@ -572,8 +576,8 @@ def find_task(what, task_dir):
     what = what.lower()
     if not re.fullmatch(r'[0-9a-f][0-9a-f-]{7,35}', what):
         return None
-    found = {m.group(1) for f in DATA_FILES for l in _read_lines(task_dir / f)
-             for m in [UUID_RE.search(l)] if m and m.group(1).startswith(what)}
+    found = {u for f in DATA_FILES for l in _read_lines(task_dir / f)
+             for u in [_uuid(l)] if u and u.startswith(what)}
     if len(found) > 1:
         sys.exit(f"gittw: {what} starts {len(found)} tasks' UUIDs; give more of it")
     return found.pop() if found else what if len(what) == 36 else None
@@ -588,7 +592,7 @@ def find_tasks(words, task_dir):
 
 
 HISTORY_CACHE = 'gittw-history.json'     # in .git: this station's only, never committed
-HISTORY_FORMAT = 1                       # raise it when what's kept, or how it's read, changes
+HISTORY_FORMAT = 2                       # raise it when what's kept, or how it's read, changes
 HISTORY_KEEP_EVERY = 50                  # write it again once this many more commits are shared
 
 
@@ -620,10 +624,10 @@ class _Replay:
             for l in diff.split('\n'):
                 if l.startswith('diff --git '):
                     name = l.rsplit('/', 1)[-1]
-                elif l.startswith(('-[', '+[')) and name in self.files:
-                    m = UUID_RE.search(l)
-                    if m:
-                        (gone if l[0] == '-' else come).append((name, m.group(1), l[1:]))
+                elif l.startswith(CHANGED_LINE) and name in self.files:
+                    u = _uuid(l[1:])
+                    if u:
+                        (gone if l[0] == '-' else come).append((name, u, l[1:]))
             for f, u, l in gone:
                 if l in self.files[f].get(u, ()):
                     self.files[f][u].remove(l)
@@ -638,9 +642,9 @@ class _Replay:
         for f in DATA_FILES:
             self.files[f] = {}
             for l in _read_lines(task_dir / f):
-                m = UUID_RE.search(l)
-                if m:
-                    self.files[f].setdefault(m.group(1), []).append(l)
+                u = _uuid(l)
+                if u:
+                    self.files[f].setdefault(u, []).append(l)
         self.tell(dict.fromkeys([u for f in DATA_FILES for u in self.files[f]] + list(self.shown)),
                   date=datetime.now().astimezone().isoformat(timespec='seconds'), user=user(task_dir),
                   station=station(task_dir), commit='')
@@ -1153,6 +1157,8 @@ def _merge_aside(task_dir, head, upstream):
         print(f"The other stations stopped tracking {', '.join(conflicted)}; so does this one, keeping its copy.")
     if r.returncode:
         if _rebase_stopped(aside):
+            for why in dict.fromkeys(re.findall(r"^gittw: can't merge .*", r.stdout + r.stderr, re.M)):
+                print(why, file=sys.stderr)
             print(f"gittw: the pull conflicted in {', '.join(conflicted) or 'a file'}, which gittw can't merge; "
                   f"undone, nothing here changed (your local commits stay).\n"
                   f"  To settle it by hand: git -C {task_dir} pull --rebase, fix those files, git add them, "
@@ -1316,7 +1322,22 @@ def cmd_sync(args):
 UUID_RE = re.compile(r'(?:^\[| )uuid:"([0-9a-fA-F-]+)"')
 
 
+def _uuid(line):
+    """The UUID of a task line, FF4 or JSON; None if there isn't one."""
+    if line.startswith('{'):
+        u = (_json_line(line) or {}).get('uuid')
+        return u if isinstance(u, str) and re.fullmatch('[0-9a-fA-F-]+', u) else None
+    m = UUID_RE.search(line)
+    return m.group(1) if m else None
+
+
 def _field(line, key):
+    if line.startswith('{'):
+        t = parse_task(line)
+        if t is not None:
+            return t.get(key, '')
+        v = (_json_line(line) or {}).get(key)         # something else on it can't be read
+        return '' if not isinstance(v, str) else _epoch(v) if ISO_RE.fullmatch(v) else v
     m = re.search(r'(?:^\[| )%s:"([^"]*)"' % re.escape(key), line)
     return m.group(1) if m else ''
 
@@ -1351,9 +1372,179 @@ UNITS = ((('status', 'end'),) * 2,
          (('edate',), ('due', 'due_duration', 'scheduled', 'sched_duration', 'duration', 'edate')))
 
 
+# Taskwarrior writes a task as FF4, [name:"value" ...], or as a JSON line in `task export`'s shape
+# (data.format=json, 2.7), and every 2.6 reads both. Everything here works on FF4's attributes, so a JSON
+# line is read into those: dates in epoch seconds, a tags_x per tag, an annotation_<epoch> per annotation.
+DATE_FIELDS = ('entry', 'modified', 'start', 'end', 'due', 'scheduled', 'until', 'wait')
+ISO_RE = re.compile(r'\d{8}T\d{6}Z')
+NUMBER_RE = re.compile(r'-?\d+(\.\d+)?([eE][-+]?\d+)?')
+
+
+class _Number(str):
+    """A JSON number, as written."""
+
+
+@functools.lru_cache(maxsize=20000)
+def _json_line(line):
+    """The object on a JSON line, or None. Shared: not to be changed."""
+    def once(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('a name twice')
+        return dict(pairs)
+    try:
+        d = json.loads(line, strict=False, parse_int=_Number, parse_float=_Number, object_pairs_hook=once)
+    except (ValueError, RecursionError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+@functools.lru_cache(maxsize=1)
+def uda_types():
+    """{name: type} of this station's UDAs, as `task` knows them; {} if it can't say."""
+    try:
+        r = subprocess.run(['task', '_show', 'rc.hooks=off', 'rc.gc=off', 'rc.verbose=nothing'], capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return dict(re.findall(r'^uda\.(.+)\.type=(\w+)$', r.stdout, re.M))
+
+
+def _type(name):
+    return 'date' if name in DATE_FIELDS else 'numeric' if name == 'imask' else uda_types().get(name, 'string')
+
+
+JSON_ESCAPES = {'"': '\\"', '\\': '\\\\', '/': '\\/', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t'}
+
+
+def _escape(text):
+    """As Taskwarrior's json::encode."""
+    return re.sub(r'["\\/\b\f\n\r\t]', lambda m: JSON_ESCAPES[m.group()], text)
+
+
+def _raw(text):
+    """Text as FF4 has it between the quotes."""
+    return _escape(text).replace('[', '&open;').replace(']', '&close;')
+
+
+def _text(raw):
+    """The text of an FF4 value. ValueError if its escapes aren't JSON's."""
+    return json.loads(f'"{raw}"', strict=False).replace('&open;', '[').replace('&close;', ']')
+
+
+def _epoch(iso):
+    return str(calendar.timegm(time.strptime(iso, '%Y%m%dT%H%M%SZ')))
+
+
+def _iso(epoch):
+    return (datetime(1970, 1, 1) + timedelta(seconds=int(epoch))).strftime('%Y%m%dT%H%M%SZ').rjust(16, '0')
+
+
+def _parse_json(line):
+    """parse_task for a JSON line: None if anything on it isn't what Taskwarrior writes there."""
+    d, out = _json_line(line), {}
+    try:
+        for k, v in (d or {}).items():
+            if k in ('id', 'urgency'):                # computed
+                continue
+            if k in ('tags', 'depends') and isinstance(v, list):
+                items = [_raw(x) for x in v]
+                if items:
+                    out[k] = ','.join(items)
+                    out.update({dict(LISTS)[k] + x: 'x' for x in items})
+            elif k == 'annotations':
+                for a in v:
+                    if set(a) != {'entry', 'description'}:
+                        return None
+                    at = int(_epoch(a['entry']) if ISO_RE.fullmatch(a['entry']) else a['entry'])
+                    while f'annotation_{at}' in out:  # two in one second: as Taskwarrior does
+                        at += 1
+                    out[f'annotation_{at}'] = _raw(a['description'])
+            elif not isinstance(v, str) or re.search(r'[\s:"\[\]]', k):
+                return None
+            elif v:
+                k = 'modified' if k == 'modification' else k
+                iso = ISO_RE.fullmatch(v) and _type(k) == 'date'
+                out[k] = _epoch(v) if iso else _raw(v)
+                if k in DATE_FIELDS and not re.fullmatch(r'-?\d+', out[k]):
+                    return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out or None
+
+
+def write_json(attrs):
+    """The JSON line for a task's attributes, in the order Taskwarrior writes them. ValueError if a value
+    can't be put in JSON."""
+    quoted = lambda raw: f'"{_escape(_text(raw))}"'
+    out, notes = [], []
+    for k in sorted(attrs):
+        v = attrs[k]
+        if not v or k in ('tags', 'depends') or k.startswith(('tags_', 'dep_')):
+            continue
+        if re.fullmatch(r'annotation_\d+', k):
+            notes.append(f'{{"entry":"{_iso(k[11:])}","description":{quoted(v)}}}')
+        elif re.fullmatch(r'-?\d+', v) and _type(k) == 'date':
+            out.append(f'"{k}":"{_iso(v)}"')
+        elif NUMBER_RE.fullmatch(v) and _type(k) == 'numeric':
+            out.append(f'"{k}":{v}')
+        else:
+            out.append(f'"{k}":{quoted(v)}')
+    if notes:
+        out.append(f'"annotations":[{",".join(notes)}]')
+    for name, _ in LISTS:
+        if attrs.get(name):
+            out.append(f'"{name}":[{",".join(quoted(x) for x in attrs[name].split(","))}]')
+    return '{' + ','.join(out) + '}'
+
+
+def _write_like(attrs, *lines):
+    """A task as JSON if any of these lines of it is, else FF4. Every Taskwarrior from 2.6 reads either."""
+    return write_json(attrs) if any(l and l.startswith('{') for l in lines) else write_task(attrs)
+
+
+def _same_value(a, b):
+    """The same value, one from FF4 and one from JSON: 5 and 5.000000, or a date in seconds and in ISO form (a
+    date UDA this station doesn't know)."""
+    if a == b or not a or not b:
+        return a == b
+    if NUMBER_RE.fullmatch(a) and NUMBER_RE.fullmatch(b):
+        return float(a) == float(b)
+    try:
+        return (_epoch(a) if ISO_RE.fullmatch(a) else a) == (_epoch(b) if ISO_RE.fullmatch(b) else b)
+    except ValueError:
+        return False
+
+
+def _parse_alike(*lines):
+    """Each line's attributes (None: can't be read). When FF4 and JSON lines of one task are compared, a value
+    both have is spelled alike in all of them, so a change of format isn't taken for a change of the task."""
+    tasks = [parse_task(l) for l in lines]
+    if None not in tasks and len({l[:1] for l in lines}) > 1:
+        for i, t in enumerate(tasks):
+            for k in t:
+                t[k] = next((d[k] for d in tasks[:i] if k in d and _same_value(d[k], t[k])), t[k])
+    return tasks
+
+
+def _only_reformatted(a, b):
+    """The same task, whether or not one is FF4 and the other JSON."""
+    if a == b:
+        return True
+    if not a or not b or a[:1] == b[:1]:
+        return False
+    x, y = _parse_alike(a, b)
+    return x is not None and x == y
+
+
+class UnreadableLine(Exception):
+    """A line in a data file with no UUID to merge it by."""
+
+
 def parse_task(line):
     """{attribute: raw value} of a task line, its escapes untouched; None unless putting it back
-    together gives exactly the same line."""
+    together gives exactly the same line. A JSON line gives the attributes the same task has in FF4."""
+    if line.startswith('{'):
+        return _parse_json(line)
     pairs = ATTR_RE.findall(line)
     if not pairs or '[' + ' '.join(f'{k}:"{v}"' for k, v in pairs) + ']' != line:
         return None
@@ -1372,7 +1563,7 @@ def merge_task(base, ours, theirs):
 
     A field one side changed takes that change. Tags and dependencies merge by entry. A task one side
     finished stays finished, whatever the other edited, unless both changed its status."""
-    b, o, t = parse_task(base), parse_task(ours), parse_task(theirs)
+    b, o, t = _parse_alike(base, ours, theirs)
     if b is None or o is None or t is None:
         return None
     late = o if _stamp(ours) >= _stamp(theirs) else t
@@ -1419,7 +1610,10 @@ def merge_task(base, ours, theirs):
             clashes.append(k)
     if out.get('status') in FINISHED:
         out.pop('start', None)                        # as `task done` does
-    return write_task(out), sorted(clashes)
+    try:
+        return _write_like(out, ours, theirs), sorted(clashes)
+    except (ValueError, OverflowError):               # a value JSON can't hold
+        return None
 
 
 def _merge_note(uuid, clashes, side):
@@ -1433,11 +1627,11 @@ def _tasks_at(task_dir, rev):
     for name in DATA_FILES:
         text = git(['show', f'{rev}:{name}'], task_dir=task_dir, check=False, capture=True)
         for l in (text.stdout.splitlines() if text.returncode == 0 else []):
-            m = UUID_RE.search(l)
-            if m:
-                if m.group(1) in out:
-                    twice.add(m.group(1))
-                out[m.group(1)] = (name, l)
+            u = _uuid(l)
+            if u:
+                if u in out:
+                    twice.add(u)
+                out[u] = (name, l)
     return {u: v for u, v in out.items() if u not in twice}
 
 
@@ -1460,16 +1654,17 @@ def settle_across_files(task_dir, before):
         m = merge_task(line, there[u][1], here[u][1])
         if m:
             merged[u] = m[0]
+            if _only_reformatted(line, here[u][1]) or _only_reformatted(line, there[u][1]):
+                continue
             side = 'theirs' if _stamp(there[u][1]) >= _stamp(here[u][1]) else 'this station'
             notes.append('gittw: task ' + _merge_note(u, m[1], side))
     if not merged:
         return []
-    uuid_of = lambda l: (UUID_RE.search(l) or [None, None])[1]
     for name in DATA_FILES:
         old, new, todo = _read_lines(task_dir / name), [], dict(merged)
         mine = lambda l: (_field(l, 'status') in FINISHED) == (name == 'completed.data')
         for l in old:
-            u = uuid_of(l)
+            u = _uuid(l)
             if u not in merged:
                 new.append(l)
             elif u in todo and mine(merged[u]):
@@ -1487,14 +1682,13 @@ def dedupe_across_files(task_dir):
     pending, completed = _read_lines(pending_p), _read_lines(completed_p)
     in_completed = {}
     for l in completed:
-        m = UUID_RE.search(l)
-        if m:
-            in_completed[m.group(1)] = l
+        if _uuid(l):
+            in_completed[_uuid(l)] = l
     notes, drop_p, drop_c = [], set(), set()
     for l in pending:
-        m = UUID_RE.search(l)
-        if m and m.group(1) in in_completed:
-            u, other = m.group(1), in_completed[m.group(1)]
+        u = _uuid(l)
+        if u and u in in_completed:
+            other = in_completed[u]
             if _stamp(l) >= _stamp(other):
                 drop_c.add(u)
                 notes.append(f"gittw: task {u[:8]} was in both files: kept the newer, pending copy")
@@ -1502,9 +1696,9 @@ def dedupe_across_files(task_dir):
                 drop_p.add(u)
                 notes.append(f"gittw: task {u[:8]} was in both files: kept the newer, completed copy")
     if drop_p:
-        _write_lines(pending_p, [l for l in pending if not (UUID_RE.search(l) and UUID_RE.search(l).group(1) in drop_p)])
+        _write_lines(pending_p, [l for l in pending if _uuid(l) not in drop_p])
     if drop_c:
-        _write_lines(completed_p, [l for l in completed if not (UUID_RE.search(l) and UUID_RE.search(l).group(1) in drop_c)])
+        _write_lines(completed_p, [l for l in completed if _uuid(l) not in drop_c])
     return notes
 
 
@@ -1595,16 +1789,18 @@ def merge_data(base, ours, theirs):
     A task only one side changed takes that side; both changed it: merged field by field
     (merge_task), the later `modified` winning a field both changed, or the whole task when there's no
     common ancestor or a line can't be parsed; removed on one side and changed on the other: the
-    change is kept (nothing is lost silently). Ours' order first, then tasks new on
+    change is kept (nothing is lost silently). A line that only went from FF4 to JSON, or back, isn't a
+    change. UnreadableLine if a line has no UUID: merging would drop it. Ours' order first, then tasks new on
     their side, so IDs on the ours side stay put."""
-    def index(lines):
+    def index(lines, whose):
         out = {}
-        for l in lines:
-            m = UUID_RE.search(l)
-            if m:
-                out[m.group(1)] = l
+        for n, l in enumerate(lines, 1):
+            u = _uuid(l)
+            if not u:
+                raise UnreadableLine(f"task line {n} {whose} has no UUID gittw can read: {l[:80]}")
+            out[u] = l
         return out
-    b, o, t = index(base), index(ours), index(theirs)
+    b, o, t = index(base, 'in the common ancestor'), index(ours, 'on our side'), index(theirs, 'on their side')
     order = list(o) + [u for u in t if u not in o]
     result, notes = [], []
     for u in order:
@@ -1621,9 +1817,12 @@ def merge_data(base, ours, theirs):
             m = merge_task(bo, oo, to) if bo else None
             if m:
                 pick = m[0]
-                notes.append(_merge_note(u, m[1], side))
+                if not (_only_reformatted(bo, oo) or _only_reformatted(bo, to)):
+                    notes.append(_merge_note(u, m[1], side))
             else:
                 notes.append(f"{u[:8]}: changed on both sides; kept the later ({side})")
+        elif _only_reformatted(bo, oo or to):
+            pick = None                               # removed on one side, only written anew on the other
         else:
             pick = oo or to
             notes.append(f"{u[:8]}: removed on one side, changed on the other; kept the change")
@@ -1633,8 +1832,13 @@ def merge_data(base, ours, theirs):
 
 
 def cmd_merge_data(args):
-    """git merge driver: gittw merge-data %O %A %B %P. Writes the result to %A; exit 0 = resolved."""
-    result, notes = merge_data(_read_lines(args.base), _read_lines(args.ours), _read_lines(args.theirs))
+    """git merge driver: gittw merge-data %O %A %B %P. Writes the result to %A; exit 0 = resolved,
+    1 = a conflict."""
+    try:
+        result, notes = merge_data(_read_lines(args.base), _read_lines(args.ours), _read_lines(args.theirs))
+    except UnreadableLine as e:                       # a conflict: the pull stops, and changes nothing
+        print(f"gittw: can't merge {args.path}: {e}", file=sys.stderr)
+        return 1
     _write_lines(args.ours, result)
     if notes:
         try:
@@ -1944,26 +2148,31 @@ class _LocalTasks:
         at = {}
         for i, lines in enumerate(self.lines):
             for n, l in enumerate(lines):
-                m = UUID_RE.search(l)
-                if m:
-                    at.setdefault(m.group(1), (i, n))
+                u = _uuid(l)
+                if u:
+                    at.setdefault(u, (i, n))
         done, gone = [], []
         for u, change in changes.items():
             place = at.get(u)
-            old = parse_task(self.lines[place[0]][place[1]]) if place else None
+            was = self.lines[place[0]][place[1]] if place else None
+            old = parse_task(was) if place else None
             if place and old is None:
                 continue
             new = change(old)
             if new is None or new == old:
                 continue
+            try:
+                line = _write_like(new, was)
+            except (ValueError, OverflowError):       # a value JSON can't hold
+                line = write_task(new)
             done.append(u)
             open_ = new.get('status') not in FINISHED
             if place and not (place[0] == 1 and open_):
-                self.lines[place[0]][place[1]] = write_task(new)
+                self.lines[place[0]][place[1]] = line
             else:                                     # new here, or reopened: out of completed.data
                 if place:
                     gone.append(place)
-                self.lines[0 if open_ else 1].append(write_task(new))
+                self.lines[0 if open_ else 1].append(line)
         for i, n in sorted(gone, reverse=True):
             del self.lines[i][n]
         if done:
@@ -2089,13 +2298,13 @@ class Group:
         tasks, unreadable = {}, set()
         for f in DATA_FILES:
             for l in _read_lines(self.task_dir / f):
-                m = UUID_RE.search(l)
-                if m and m.group(1) not in tasks:
+                u = _uuid(l)
+                if u and u not in tasks:
                     t = parse_task(l)
                     if t:
-                        tasks[m.group(1)] = t
+                        tasks[u] = t
                     else:
-                        unreadable.add(m.group(1))
+                        unreadable.add(u)
         return tasks, unreadable
 
     def project(self, t, here, base=None):
@@ -2296,9 +2505,9 @@ class Group:
             head, _, diff = block.partition('\n')
             where, _, who = head.partition('\x1f')
             for l in diff.split('\n'):
-                m = UUID_RE.search(l) if l.startswith(('+[', '-[')) else None
-                if m:
-                    out[m.group(1)] = (who.strip(), where.strip())
+                u = _uuid(l[1:]) if l.startswith(CHANGED_LINE) else None
+                if u:
+                    out[u] = (who.strip(), where.strip())
         return out
 
     def told(self, p, here, theirs, odd):
@@ -2524,7 +2733,7 @@ def _open_shared_task(what, task_dir, doing):
     saying why it can't be `doing`."""
     uuid = find_task(what, task_dir)
     t = next((parse_task(l) for f in DATA_FILES for l in _read_lines(task_dir / f)
-              if uuid and f'uuid:"{uuid}"' in l), None)
+              if uuid and _uuid(l) == uuid), None)
     if not t:
         sys.exit(f"gittw: no task {what!r} here (give an ID, a UUID or its first 8 characters)")
     if not t.get('group'):

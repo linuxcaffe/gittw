@@ -275,6 +275,11 @@ by task, by UUID:
 - a task both sides changed is merged field by field. Fields that only make sense together (`status` and `end`,
   the recurrence fields, the dates `edate` comes from) come from one side. With no common ancestor, or a line it
   can't read, the later copy wins whole;
+- a task line may be Taskwarrior's `[…]` (FF4) or a JSON line (`data.format=json`, planned for Taskwarrior 2.7), and
+  the two mix: they merge field by field all the same, and the result is JSON if either side's line was. Going from
+  one to the other isn't a change. Every station needs gittw 0.14.0 **before** any of them writes JSON lines: older ones
+  drop those tasks when both sides changed the file;
+- a line with no UUID stops the merge, with nothing changed, and says which line it is;
 - removed on one side and changed on the other: the change is kept;
 - this side's order first, then the other side's new tasks, so IDs here stay put.
 

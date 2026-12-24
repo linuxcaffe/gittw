@@ -108,7 +108,7 @@ def test_parsing_and_writing_a_line_gives_it_back():
     l = line(U1, r'a \"b\"', 1, tags='x', tags_x='x')
     assert gittw.parse_task(l) and gittw.write_task(gittw.parse_task(l)) == \
         '[' + ' '.join(sorted(l[1:-1].replace(r'a \"b\"', 'Q').split())).replace('Q', r'a \"b\"') + ']'
-    assert gittw.parse_task('{"uuid":"x"}') is None and gittw.parse_task('') is None
+    assert gittw.parse_task('{"uuid":"x"') is None and gittw.parse_task('') is None
 
 
 # ── two stations ──────────────────────────────────────────────────────────────
