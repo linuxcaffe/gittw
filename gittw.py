@@ -91,7 +91,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.13.3'
+__version__ = '0.13.4'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the

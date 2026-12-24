@@ -384,6 +384,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.13.4 | after a pull, tw-alarms sets or cancels what changed |
 | 0.13.3 | tasks changed while a sync runs are no longer lost; a commit waits for the hook's own |
 | 0.13.2 | the share reports show a short UUID, the same for everyone |
 | 0.13.1 | `gittw init` keeps `local.rc` out of git; the README rewritten |
@@ -405,4 +406,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.13.3
+- Version: 0.13.4
