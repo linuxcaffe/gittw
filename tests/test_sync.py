@@ -454,8 +454,9 @@ def test_a_running_task_is_waited_for(tmp_path):
     changes would be undone"""
     assert gittw._wait_for_task(limit=0.2) in (True, False)
     fake = tmp_path / 'task'
-    shutil.copy(shutil.which('sleep'), fake)
-    p = subprocess.Popen([str(fake), '1'])
+    fake.write_text('#!/bin/sh\nsleep 1\nexit 0\n')     # a script runs under its own name; a copy of sleep may not
+    fake.chmod(0o755)                                    # run at all (one program for all of coreutils: Ubuntu 26.04)
+    p = subprocess.Popen([str(fake)])
     try:
         time.sleep(0.2)
         assert gittw._wait_for_task(limit=0.1) is False, 'still running: go on after a while'
