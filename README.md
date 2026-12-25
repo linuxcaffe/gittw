@@ -428,6 +428,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.14.1 | the README says first that the whole `~/.task` syncs, and what to do with a Taskserver |
 | 0.14.0 | task data as JSON lines (`data.format=json`) merges by field, also mixed with FF4; a line with no UUID stops the merge |
 | 0.13.4 | after a pull, tw-alarms sets or cancels what changed |
 | 0.13.3 | tasks changed while a sync runs are no longer lost; a commit waits for the hook's own |
@@ -451,4 +452,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.14.0
+- Version: 0.14.1
