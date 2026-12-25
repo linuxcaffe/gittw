@@ -3,13 +3,13 @@
 
 # gittw
 
-**`task sync` moves your tasks. gittw moves your whole Taskwarrior.**
+**A Taskserver syncs your tasks. gittw syncs your whole Taskwarrior.**
 
 Your tasks are only half of it. The other half is what you've built around them: reports, contexts, UDAs, urgency,
-hooks, scripts, themes. `task sync` carries none of that, so a second device gets your data and a bare
+hooks, scripts, themes. A Taskserver carries none of that, so a second device gets your data and a bare
 Taskwarrior. gittw syncs the **entire `~/.task` directory**, so every device has the same working environment:
 
-| Travels between your devices | `task sync` | `gittw sync` |
+| Travels between your devices | Taskserver | gittw |
 |---|---|---|
 | Tasks, pending and completed | yes | yes |
 | `.taskrc`: reports, contexts, urgency, UDA definitions | no | yes (kept in `~/.task`, [see below](#sync-your-own-stations)) |
@@ -25,6 +25,12 @@ orphans; without your hooks, whatever they do for you stops; without your report
 `tw -I some-hook` on the laptop and a `gittw sync` on each side puts that hook on the phone too, configured the same
 way. A new device is a `git clone` away from being yours ([A new station](#a-new-station)). What should differ per
 device stays in its own `local.rc`, which never travels.
+
+**Already have a Taskserver?** Nothing changes until you say so. On Taskwarrior 2.6, `task sync` goes on using the
+Taskserver and `gittw sync` uses git. In Taskwarrior 2.7 (in development), `task sync` does either: the Taskserver if
+`taskd.server` is set, otherwise gittw. `sync.method=gittw` or `sync.method=taskd` in your `.taskrc` chooses one, and
+`task diag` shows which is in use. It's one or the other for a set of devices: `gittw sync` never contacts a
+Taskserver, and syncing the same tasks both ways leads to trouble.
 
 ## What it does
 
