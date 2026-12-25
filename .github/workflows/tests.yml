@@ -17,6 +17,8 @@ jobs:
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      passed: ${{ steps.test.outputs.passed }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,15 +51,28 @@ jobs:
           "$HOME/tw2/bin/task" --version | tee /dev/stderr | grep -q '^2\.'
       - run: python -m pip install -q pytest pytest-xdist
       - name: Test
+        id: test
         env:   # it looks for any running task, so the other tests' would confuse it
           ALONE: tests/test_sync.py::test_a_running_task_is_waited_for
         run: |
           python -m pytest tests -n 4 -rs --durations=5 --junitxml=parallel.xml --deselect "$ALONE"
           python -m pytest "$ALONE" -rs --junitxml=alone.xml
           python - <<'PY'
-          import sys, xml.etree.ElementTree as ET
+          import os, sys, xml.etree.ElementTree as ET
           suites = [next(ET.parse(f).getroot().iter('testsuite')) for f in ('parallel.xml', 'alone.xml')]
           tests, skipped = (sum(int(s.get(k)) for s in suites) for k in ('tests', 'skipped'))
+          bad = sum(int(s.get(k)) for s in suites for k in ('failures', 'errors'))
+          print(f'passed={tests - skipped - bad}', file=open(os.environ['GITHUB_OUTPUT'], 'a'))
           print(tests, 'tests,', skipped, 'skipped')
           sys.exit('Some tests were skipped: every one must run here' if skipped else 0)
           PY
+
+  badge:
+    needs: tests
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_name == 'main' }}
+    permissions:
+      contents: write
+    uses: linuxcaffe/awesome-taskwarrior/.github/workflows/count-badge.yml@main
+    with:
+      result: ${{ needs.tests.result }}
+      passed: ${{ needs.tests.outputs.passed }}
