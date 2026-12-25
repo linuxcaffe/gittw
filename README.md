@@ -3,7 +3,7 @@
 
 # gittw
 
-[![tests](https://github.com/linuxcaffe/gittw/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/linuxcaffe/gittw/actions/workflows/tests.yml)
+[![tests](https://raw.githubusercontent.com/linuxcaffe/gittw/badges/tests-main.svg)](https://github.com/linuxcaffe/gittw/actions/workflows/tests.yml)
 
 **A Taskserver syncs your tasks. gittw syncs your whole Taskwarrior.**
 
