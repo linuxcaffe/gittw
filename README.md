@@ -3,6 +3,8 @@
 
 # gittw
 
+[![tests](https://github.com/linuxcaffe/gittw/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/linuxcaffe/gittw/actions/workflows/tests.yml)
+
 **A Taskserver syncs your tasks. gittw syncs your whole Taskwarrior.**
 
 Your tasks are only half of it. The other half is what you've built around them: reports, contexts, UDAs, urgency,
@@ -352,6 +354,11 @@ and writes it back into your data, keeping your own fields. A push that loses a 
 again.
 A commit to the group carries the station and user of who made the change, so `history` names them and not the
 station that relayed it.
+
+**Tested where tasks could get lost.** The tests run real `task` and real git between throwaway stations: two that edit
+the same task, tasks changed in the middle of a sync, a pull that's interrupted, random runs of edits and syncs. Every
+push runs all of them on GitHub, against the released Taskwarrior 2 and on the oldest and newest Python gittw is
+tested with (3.10 and 3.14), and a skipped test counts as a failure. To run them yourself: `python3 -m pytest tests`.
 
 ## Setting up
 
