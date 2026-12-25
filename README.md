@@ -3,15 +3,39 @@
 
 # gittw
 
-**Your tasks on every device you own, and the ones you choose, shared with the people you choose. Just git.**
+**`task sync` moves your tasks. gittw moves your whole Taskwarrior.**
+
+Your tasks are only half of it. The other half is what you've built around them: reports, contexts, UDAs, urgency,
+hooks, scripts, themes. `task sync` carries none of that, so a second device gets your data and a bare
+Taskwarrior. gittw syncs the **entire `~/.task` directory**, so every device has the same working environment:
+
+| Travels between your devices | `task sync` | `gittw sync` |
+|---|---|---|
+| Tasks, pending and completed | yes | yes |
+| `.taskrc`: reports, contexts, urgency, UDA definitions | no | yes (kept in `~/.task`, [see below](#sync-your-own-stations)) |
+| Hooks | no | yes |
+| Scripts, config files, themes, docs | no | yes |
+| Apps installed with `tw -I` | no | yes |
+| Who changed what, when, on which device | no | yes, in git |
+
+It matters because tasks depend on their environment. Without its UDA definitions, a task's own fields are
+orphans; without your hooks, whatever they do for you stops; without your reports, `task next` is someone else's.
+
+**Install once, have it everywhere.** With [awesome-taskwarrior](https://github.com/linuxcaffe/awesome-taskwarrior),
+`tw -I some-hook` on the laptop and a `gittw sync` on each side puts that hook on the phone too, configured the same
+way. A new device is a `git clone` away from being yours ([A new station](#a-new-station)). What should differ per
+device stays in its own `local.rc`, which never travels.
+
+## What it does
 
 gittw keeps Taskwarrior 2.6's `~/.task` in a git repo on a host you pick. It does three things:
 
 - **Sync** your own devices (*stations*): a laptop, a desktop, a phone. Each one works offline, and `gittw sync`
-  brings them together. Two stations that changed the same task are merged field by field, so nothing is lost.
-- **Share** some tasks with other people and keep the rest private. Put a task in `group:dev` and it travels
-  through that group's own small repo; `user:sam` says whose it is. `gittw claim` takes one, `gittw handback`
-  gives it back for review, and reports show who has what.
+  brings them together, tasks and environment. Two stations that changed the same task are merged field by field,
+  so nothing is lost.
+- **Share** some tasks with other people and keep the rest private: only those tasks travel, never your
+  environment. Put a task in `group:dev` and it travels through that group's own small repo; `user:sam` says whose
+  it is. `gittw claim` takes one, `gittw handback` gives it back for review, and reports show who has what.
 - **See** what happened: `gittw history` for any task or filter, from every station and person, `gittw news` for
   what others did since you last looked, `gittw status` for what's waiting.
 
@@ -20,7 +44,7 @@ plain Taskwarrior attributes (`group:`, `user:`, `state:`, `start`), so every re
 understands them: in [tw-web](https://github.com/linuxcaffe/tw-web)'s Kanban, a claimed task is in the Started
 lane and a handed-back one in Review.
 
-**Contents:** [Quick start](#quick-start) · [Sync](#sync-your-own-stations) ·
+**Contents:** [What it does](#what-it-does) · [Quick start](#quick-start) · [Sync](#sync-your-own-stations) ·
 [Share](#share-tasks-with-other-people) · [See](#see-what-happened) · [Commands](#commands) ·
 [Settings](#settings) · [How it works](#how-it-works) · [Setting up](#setting-up) · [Changes](#changes)
 
@@ -32,8 +56,9 @@ gittw init git@github.com:you/tasks.git       # ~/.task becomes a repo, with tha
 gittw sync                                    # commit, pull, push: run it whenever you like
 ```
 
-On your next device, clone the same repo as `~/.task` and `gittw sync` there too. Each `task` command is
-committed by a hook as you go; `sync` is what moves it between stations.
+On your next device, clone the same repo as `~/.task`, and your tasks, config, hooks and scripts arrive together
+([A new station](#a-new-station) has the steps). Each `task` command is committed by a hook as you go; `sync` is what
+moves it between stations.
 
 To share, someone starts a group in an empty private repo, everyone else joins, and you say who you are:
 
@@ -71,7 +96,11 @@ gittw status      # what's uncommitted, what's incoming and from which station, 
 - **Undo:** `gittw undo` lists recent commits and restores `~/.task` to one of them, as a new commit: nothing
   is rewritten, so the undo can be undone.
 
-Your `.taskrc` can travel too: `gittw init` offers to move it into `~/.task` and leave a symlink.
+**Let your `.taskrc` travel too.** Taskwarrior keeps it in your home directory, outside `~/.task`, so `gittw init`
+offers to move it in and leave a symlink. Say yes: it's where your reports, contexts and UDAs are defined.
+
+**What doesn't travel** is whatever lives outside `~/.task`: Taskwarrior itself, compiled programs, Python packages a
+hook needs. Install those on each station.
 
 ## Share tasks with other people
 
@@ -359,8 +388,12 @@ clone, `local.rc`, tw-web).
 
 `gittw init` writes a `.gitignore` for Taskwarrior's runtime files (`undo.data`, `backlog.data`, locks, logs) and
 `local.rc`.
-Whether `hooks/` and `scripts/` should travel depends on whether they're the same on every station; with
-awesome-taskwarrior they are, since its manifest records `~/.task/…` paths.
+Everything else travels, `hooks/` and `scripts/` included: that's the point. awesome-taskwarrior's manifest records
+`~/.task/…` paths, so its apps work wherever they land. If a hook or script only makes sense on one machine, add
+that file to `.gitignore` rather than its whole directory.
+
+Hooks and scripts are code that runs on every station, so keep the repo private and give push access to nobody
+but yourself. Sharing with others goes through a [group](#share-tasks-with-other-people), which carries tasks only.
 
 ### Credentials: git-crypt
 
