@@ -436,6 +436,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.14.3 | text that isn't valid UTF-8 (an emoji garbled on its way through a hook) no longer stops a sync; it is kept as it is |
 | 0.14.2 | group rules are read by code shared with need-priority (`tw_auto.py`), and know `project.has:text` |
 | 0.14.1 | the README says first that the whole `~/.task` syncs, and what to do with a Taskserver |
 | 0.14.0 | task data as JSON lines (`data.format=json`) merges by field, also mixed with FF4; a line with no UUID stops the merge |
@@ -461,4 +462,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.14.2
+- Version: 0.14.3

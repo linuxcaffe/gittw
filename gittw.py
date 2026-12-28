@@ -96,7 +96,12 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.14.2'
+__version__ = '0.14.3'
+# Task data and git's output, read whatever is in them: a byte that isn't UTF-8 is kept and written back as it was.
+# (task 2.6 and 2.7 save an emoji a hook hands over as \ud83c\udf89 as six bytes that aren't UTF-8; one stopped
+# every sync on s5, 2026-12-28.)
+BYTES = {'encoding': 'utf-8', 'errors': 'surrogateescape'}
+TEXT = {'text': True, **BYTES}
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -120,7 +125,7 @@ def get_task_dir():
 def git(args, task_dir=None, check=True, capture=False):
     td = task_dir or get_task_dir()
     cmd = ['git', '-C', str(td)] + args
-    result = subprocess.run(cmd, capture_output=capture, text=True)
+    result = subprocess.run(cmd, capture_output=capture, **TEXT)
     if check and result.returncode != 0:
         if capture and result.stderr.strip():
             print(result.stderr.strip(), file=sys.stderr)
@@ -250,7 +255,7 @@ def by(who, where):
 def _commit_pending(task_dir, message=None, trailers=None):
     """Stage and commit any pending changes. Returns True if a commit was made. The on-exit hook may be
     committing at the same moment: then git finds its lock taken, or nothing left to commit; look again."""
-    q = lambda *a: subprocess.run(['git', '-C', str(task_dir), *a], capture_output=True, text=True,
+    q = lambda *a: subprocess.run(['git', '-C', str(task_dir), *a], capture_output=True, **TEXT,
                                   env={**os.environ, 'LC_ALL': 'C'})
     for attempt in range(10):
         if attempt:
@@ -281,11 +286,11 @@ def _adopt_existing_repo(task_dir, remote):
     # Show what we found
     log = subprocess.run(
         ['git', '-C', str(task_dir), 'log', '--oneline', '-3'],
-        capture_output=True, text=True
+        capture_output=True, **TEXT
     )
     existing_remote = subprocess.run(
         ['git', '-C', str(task_dir), 'remote', '-v'],
-        capture_output=True, text=True
+        capture_output=True, **TEXT
     )
     print(f"Found existing git repo in {task_dir}")
     if log.stdout.strip():
@@ -327,7 +332,7 @@ def _adopt_existing_repo(task_dir, remote):
     # files are irrelevant — git already ignores them without --cached).
     ignored = subprocess.run(
         ['git', '-C', str(task_dir), 'ls-files', '-i', '--cached', '--exclude-standard', '-z'],
-        capture_output=True, text=True
+        capture_output=True, **TEXT
     )
     if ignored.stdout.strip():
         files = [f for f in ignored.stdout.split('\0') if f]
@@ -343,7 +348,7 @@ def _adopt_existing_repo(task_dir, remote):
     # Commit
     result = subprocess.run(
         ['git', '-C', str(task_dir), 'status', '--porcelain'],
-        capture_output=True, text=True
+        capture_output=True, **TEXT
     )
     if result.stdout.strip():
         subprocess.run(['git', '-C', str(task_dir), 'add', '-A'], check=True)
@@ -363,7 +368,7 @@ def _set_remote(task_dir, remote):
         return
     r = subprocess.run(
         ['git', '-C', str(task_dir), 'remote'],
-        capture_output=True, text=True
+        capture_output=True, **TEXT
     )
     if 'origin' in r.stdout.split():
         subprocess.run(['git', '-C', str(task_dir), 'remote', 'set-url', 'origin', remote], check=True)
@@ -567,7 +572,7 @@ def _task_read(task_dir, *args):
     """Run a read-only `task` helper. The helper comes first, so a word such as `delete` after it is only
     ever part of the filter; our settings come last, so nothing typed can override them."""
     return subprocess.run(['task', *args, f'rc.data.location={task_dir}', 'rc.hooks=off', 'rc.gc=off',
-                           'rc.verbose=nothing', 'rc.context=none'], capture_output=True, text=True,
+                           'rc.verbose=nothing', 'rc.context=none'], capture_output=True, **TEXT,
                           stdin=subprocess.DEVNULL)
 
 
@@ -661,7 +666,7 @@ def _load_history(path, task_dir):
     import json
     said = lambda *args: git(list(args), task_dir=task_dir, check=False, capture=True)
     try:
-        kept = json.loads(path.read_text(encoding='utf-8'))
+        kept = json.loads(path.read_text(**BYTES))
         at = kept['at']
         if kept['format'] == HISTORY_FORMAT and re.fullmatch('[0-9a-f]{40,64}', at):
             replay = _Replay({f: dict(kept['files'][f]) for f in DATA_FILES},
@@ -681,7 +686,7 @@ def _save_history(path, at, replay):
     tmp = None
     try:
         fd, tmp = tempfile.mkstemp(prefix=path.name, dir=path.parent)          # mode 600
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', **BYTES) as f:
             f.write(json.dumps({'format': HISTORY_FORMAT, 'at': at, 'files': replay.files,
                                 'events': [[e[k] for k in _EVENT] for e in replay.events]},
                                ensure_ascii=False, separators=(',', ':')))
@@ -1079,7 +1084,7 @@ def _swap_in(task_dir, head, new):
     no hook can commit in between (its commit would hold the others' changes as this station's own, and
     conflict with them ever after). Refused, with nothing changed, when a file that differs between the
     two was changed since, or head isn't the last commit any more."""
-    q = lambda *a, **kw: subprocess.run(['git', '-C', str(task_dir), *a], capture_output=True, text=True, **kw)
+    q = lambda *a, **kw: subprocess.run(['git', '-C', str(task_dir), *a], capture_output=True, **TEXT, **kw)
     refused = lambda why: subprocess.CompletedProcess([], 1, '', why)
     keep = {rel: (task_dir / rel).read_bytes() for rel in KEEP_WHEN_UNTRACKED if (task_dir / rel).is_file()}
     tracked = lambda rel: q('ls-files', '--error-unmatch', rel).returncode == 0
@@ -1139,7 +1144,7 @@ def _merge_aside(task_dir, head, upstream):
     # Encrypted files stay as they're stored: git-crypt 0.6 doesn't find its key from here
     plain = [x for k in ('clean', 'smudge') for x in ('-c', f'filter.git-crypt.{k}=cat')]
     env = {**os.environ, 'GIT_EDITOR': 'true'}
-    q = lambda *a: subprocess.run(['git', '-C', str(aside), *plain, *a], capture_output=True, text=True, env=env)
+    q = lambda *a: subprocess.run(['git', '-C', str(aside), *plain, *a], capture_output=True, **TEXT, env=env)
     r = git([*plain, 'worktree', 'add', '-q', '--detach', str(aside), head], task_dir=task_dir,
             check=False, capture=True)
     if r.returncode == 0:
@@ -1352,13 +1357,13 @@ def _stamp(line):
 
 def _read_lines(path):
     try:
-        return [l for l in Path(path).read_text().split('\n') if l.strip()]   # splitlines() also splits on U+2028
+        return [l for l in Path(path).read_text(**BYTES).split('\n') if l.strip()]   # splitlines() also splits on U+2028
     except OSError:
         return []
 
 
 def _write_lines(path, lines):
-    Path(path).write_text(''.join(l + '\n' for l in lines))
+    Path(path).write_text(''.join(l + '\n' for l in lines), **BYTES)
 
 
 # ── one task, changed on both sides ───────────────────────────────────────────
@@ -1405,7 +1410,7 @@ def uda_types():
     """{name: type} of this station's UDAs, as `task` knows them; {} if it can't say."""
     try:
         r = subprocess.run(['task', '_show', 'rc.hooks=off', 'rc.gc=off', 'rc.verbose=nothing'], capture_output=True,
-                           text=True, stdin=subprocess.DEVNULL, timeout=10)
+                           **TEXT, stdin=subprocess.DEVNULL, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return {}
     return dict(re.findall(r'^uda\.(.+)\.type=(\w+)$', r.stdout, re.M))
@@ -1724,7 +1729,7 @@ def gc_at_sync(task_dir):
     before = [_read_lines(task_dir / f) for f in DATA_FILES]
     subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.gc=on', 'rc.hooks=off', 'rc.context=none',
                     'rc.confirmation=no', 'rc.verbose=nothing', 'count'],
-                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                   capture_output=True, **TEXT, stdin=subprocess.DEVNULL)
     after = [_read_lines(task_dir / f) for f in DATA_FILES]
     moved = len(before[0]) - len(after[0])
     return [f"gittw: gc moved {moved} finished task{'s' if moved != 1 else ''} to completed.data"] if moved > 0 else []
@@ -1739,7 +1744,7 @@ def events_after_pull(task_dir):
     try:
         if b'--no-fetch' not in ev.read_bytes():
             return []
-        r = subprocess.run([str(ev), 'refresh', '--no-fetch'], capture_output=True, text=True, timeout=60,
+        r = subprocess.run([str(ev), 'refresh', '--no-fetch'], capture_output=True, **TEXT, timeout=60,
                            stdin=subprocess.DEVNULL, env=dict(os.environ, TW_TASK_DIR=str(task_dir)))
     except (OSError, subprocess.TimeoutExpired) as e:
         return [f"gittw: events refresh --no-fetch failed: {e}"]
@@ -1756,7 +1761,7 @@ def alarms_after_pull(task_dir):
     if not os.access(al, os.X_OK):
         return []
     try:
-        r = subprocess.run([str(al), 'arm'], capture_output=True, text=True, timeout=30,
+        r = subprocess.run([str(al), 'arm'], capture_output=True, **TEXT, timeout=30,
                            stdin=subprocess.DEVNULL, env=dict(os.environ, TW_TASK_DIR=str(task_dir)))
     except (OSError, subprocess.TimeoutExpired) as e:
         return [f"gittw: alarms arm failed: {e}"]
@@ -1844,7 +1849,7 @@ def cmd_merge_data(args):
     _write_lines(args.ours, result)
     if notes:
         try:
-            gd = subprocess.run(['git', 'rev-parse', '--git-common-dir'], capture_output=True, text=True).stdout.strip()
+            gd = subprocess.run(['git', 'rev-parse', '--git-common-dir'], capture_output=True, **TEXT).stdout.strip()
             with open(Path(gd or '.git') / 'gittw-merge.log', 'a') as f:
                 stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 for n in notes:
@@ -1955,7 +1960,7 @@ def cmd_undo(args):
 
     status = subprocess.run(
         ['git', '-C', str(task_dir), 'status', '--porcelain'],
-        capture_output=True, text=True
+        capture_output=True, **TEXT
     )
     if not status.stdout.strip():
         print("Already at that state — nothing to restore.")
@@ -2007,7 +2012,7 @@ def cmd_unshared(args):
     base = ['task', f'rc.data.location={get_task_dir()}', 'rc.hooks=off', 'rc.context=none', 'rc.gc=off',
             'rc.recurrence=off', 'rc.confirmation=no']
     r = subprocess.run(base + ['rc.verbose=nothing', 'rc.json.array=on', 'status:pending', 'export'],
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, **TEXT, stdin=subprocess.DEVNULL)
     if r.returncode:
         sys.exit(f'gittw: task export failed: {r.stderr.strip()}')
     found = {}
@@ -2206,8 +2211,7 @@ class Group:
         who = user(self.task_dir)
         mail = re.sub(r'[^\w.@-]', '_', f'{who}@{station(self.task_dir)}') + '.gittw.invalid'
         names = {f'GIT_{r}_{k}': v for r in ('AUTHOR', 'COMMITTER') for k, v in (('NAME', who), ('EMAIL', mail))}
-        return subprocess.run(['git', '--git-dir', str(self.repo), *args], capture_output=True, text=True,
-                              encoding='utf-8', errors='surrogateescape', input=stdin if stdin is not None else '',
+        return subprocess.run(['git', '--git-dir', str(self.repo), *args], capture_output=True, **TEXT, input=stdin if stdin is not None else '',
                               env={**os.environ, **names, **(env or {})})
 
     def out(self, *args, **kw):
@@ -2748,7 +2752,7 @@ def _open_shared_task(what, task_dir, doing):
 def _task_write(task_dir, uuid, command, *words):
     """One `task` write to one task, hooks on, as typed by hand."""
     r = subprocess.run(['task', f'rc.data.location={task_dir}', 'rc.confirmation=no', 'rc.verbose=nothing',
-                        uuid, command, *words], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                        uuid, command, *words], capture_output=True, **TEXT, stdin=subprocess.DEVNULL)
     if r.returncode:
         sys.exit(f"gittw: task {command} failed: {(r.stderr or r.stdout).strip()}")
 
@@ -2945,6 +2949,8 @@ def main():
     remote_sub.add_parser('show')
     p_remote.set_defaults(func=cmd_remote)
 
+    for out in (sys.stdout, sys.stderr):             # what can't be shown prints as ?
+        out.reconfigure(encoding='utf-8', errors='replace')
     argv = sys.argv[1:]
     if argv[:1] == ['history']:
         argv = argv[:1] + _split_history_args(argv[1:])
