@@ -102,7 +102,7 @@ def auto_rules(auto, task_dir):
                     key, sep, terms = line.split('#', 1)[0].partition('=')
                     key = key.strip()
                     value = key[len(head):-len(tail)]
-                    if sep and value and '.' not in value and key == head + value + tail:
+                    if sep and value and ('.' not in value or auto.get('dotted')) and key == head + value + tail:
                         rules[value] = [t.strip() for t in terms.split(',') if t.strip()]
         except OSError:
             pass
