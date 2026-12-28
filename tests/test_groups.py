@@ -84,17 +84,17 @@ class Box:
     ('dev', {'description': 'dev'}, None),
 ])
 def test_terms(term, task, want):
-    assert hook.term_matches(term, task) is want
+    assert hook.auto_term(term, task) is want
 
 
 def test_rules_in_order_and_local_rc_wins(tmp_path):
     (tmp_path / 'config').mkdir()
     (tmp_path / 'config' / 'gittw.rc').write_text(
         'gittw.autocommit = yes\n# group.no.auto = +x\ngroup.dev.auto = project:tw , +dev  # mine\ngroup.house.auto=+dev\n')
-    assert hook.read_rules(str(tmp_path)) == [('dev', ['project:tw', '+dev']), ('house', ['+dev'])]
-    assert hook.group_for({'tags': ['dev']}, hook.read_rules(str(tmp_path))) == ('dev', '+dev')
+    assert hook.auto_rules(hook.AUTO, str(tmp_path)) == [('dev', ['project:tw', '+dev']), ('house', ['+dev'])]
+    assert hook.group_for({'tags': ['dev']}, hook.auto_rules(hook.AUTO, str(tmp_path))) == ('dev', '+dev')
     (tmp_path / 'local.rc').write_text('group.dev.auto =\n')       # off on this station
-    assert hook.group_for({'tags': ['dev']}, hook.read_rules(str(tmp_path))) == ('house', '+dev')
+    assert hook.group_for({'tags': ['dev']}, hook.auto_rules(hook.AUTO, str(tmp_path))) == ('house', '+dev')
 
 
 # ── the hook ─────────────────────────────────────────────────────────────────

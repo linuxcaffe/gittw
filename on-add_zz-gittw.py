@@ -84,49 +84,67 @@ import os
 import sys
 
 
-def read_rules(task_dir):
-    """[(group, [term, …])] in the order written; local.rc's rule for a group replaces gittw.rc's."""
+# What auto (below) fills in, and from which rules
+AUTO = dict(attr='group', rules='group.*.auto', files=['config/gittw.rc', 'local.rc'])
+
+# >>> tw_auto.py >>> a copy: edit awesome-taskwarrior/lib/tw_auto.py, then make-awesome.py --libs
+import os
+
+
+def auto_rules(auto, task_dir):
+    """[(value, [term, ...])]: in the order of auto['values'], else as written."""
+    head, _, tail = auto['rules'].partition('*')
     rules = {}
-    for name in (os.path.join('config', 'gittw.rc'), 'local.rc'):
+    for name in auto['files']:
         try:
-            with open(os.path.join(task_dir, name), encoding='utf-8') as f:
+            with open(os.path.join(task_dir, name), encoding='utf-8', errors='replace') as f:
                 for line in f:
-                    key, sep, value = line.split('#', 1)[0].partition('=')
-                    parts = key.strip().split('.')
-                    if sep and len(parts) == 3 and parts[0] == 'group' and parts[1] and parts[2] == 'auto':
-                        rules[parts[1]] = [t.strip() for t in value.split(',') if t.strip()]
+                    key, sep, terms = line.split('#', 1)[0].partition('=')
+                    key = key.strip()
+                    value = key[len(head):-len(tail)]
+                    if sep and value and '.' not in value and key == head + value + tail:
+                        rules[value] = [t.strip() for t in terms.split(',') if t.strip()]
         except OSError:
             pass
-    return list(rules.items())
+    return [(v, rules[v]) for v in auto.get('values', rules) if v in rules]
 
 
-def term_matches(term, task):
-    """One term of a rule: +tag, project:x (x and x.anything, not xy), project.is:x, desc.has:text.
-    None for a term gittw doesn't know, which never matches."""
+def auto_term(term, task):
+    """Does one term match the task? None: not a term auto knows, so it never matches."""
     if term.startswith('+') and len(term) > 1:
         return term[1:] in (task.get('tags') or [])
-    key, sep, value = term.partition(':')
-    if not sep or not value:
+    key, _, value = term.partition(':')
+    if not value:
         return None
-    project = task.get('project') or ''
-    if key in ('project', 'proj', 'pro'):
-        return project == value or project.startswith(value + '.')
-    if key in ('project.is', 'proj.is', 'pro.is'):
-        return project == value
-    if key in ('description.has', 'desc.has'):
+    name, _, how = key.partition('.')
+    if name in ('project', 'proj', 'pro'):
+        project = task.get('project') or ''
+        if how == '':
+            return project == value or project.startswith(value + '.')
+        if how == 'is':
+            return project == value
+        if how == 'has':
+            return value in project
+    if name in ('description', 'desc') and how == 'has':
         return value.lower() in (task.get('description') or '').lower()
     return None
 
 
+def auto_assign(auto, rules, task):
+    """(value, the term that matched), (default, None), or None when set already or nothing matches."""
+    if task.get(auto['attr']):
+        return None
+    for value, terms in rules:
+        for term in terms:
+            if auto_term(term, task):
+                return value, term
+    return (auto['default'], None) if auto.get('default') else None
+# <<< tw_auto.py <<<
+
+
 def group_for(task, rules):
     """(group, the term that matched) for a task no one has placed yet, else None."""
-    if task.get('group') or 'private' in (task.get('tags') or []):
-        return None
-    for group, terms in rules:
-        for term in terms:
-            if term_matches(term, task):
-                return group, term
-    return None
+    return None if 'private' in (task.get('tags') or []) else auto_assign(AUTO, rules, task)
 
 
 def stampable(task):
@@ -139,7 +157,7 @@ def main():
     line = sys.stdin.readline()
     out, note = line.rstrip('\n'), ''
     try:
-        rules = read_rules(os.environ.get('TW_TASK_DIR') or os.path.expanduser('~/.task'))
+        rules = auto_rules(AUTO, os.environ.get('TW_TASK_DIR') or os.path.expanduser('~/.task'))
         if rules:
             import json
             task = json.loads(line)

@@ -96,7 +96,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.14.1'
+__version__ = '0.14.2'
 DATA_FILES = ('pending.data', 'completed.data')
 MERGE_DRIVER = 'twdata'
 # tw-events' files: yours only ever gets lines appended, so both sides' lines are kept; the
@@ -1994,14 +1994,14 @@ def cmd_unshared(args):
     """Open tasks that a group.<name>.auto rule matches and no group has."""
     import json
     hook = _group_hook()
-    rules = hook.read_rules(str(get_task_dir()))
+    rules = hook.auto_rules(hook.AUTO, str(get_task_dir()))
     if not rules:
         print('No rules yet. Add one to ~/.task/config/gittw.rc, for example:\n'
               '  group.dev.auto = project:tw, +dev')
         return 0
     for group, terms in rules:
         for term in terms:
-            if hook.term_matches(term, {}) is None:
+            if hook.auto_term(term, {}) is None:
                 print(f"gittw: group.{group}.auto: '{term}' isn't a term gittw knows, so it matches nothing",
                       file=sys.stderr)
     base = ['task', f'rc.data.location={get_task_dir()}', 'rc.hooks=off', 'rc.context=none', 'rc.gc=off',

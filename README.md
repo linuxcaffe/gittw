@@ -132,6 +132,7 @@ group.dev.auto = project:tw, project:nb, +dev
 |---|---|
 | `project:tw` | `tw` and `tw.web`, but not `tw2nb` or `tw-web` (Taskwarrior's own `project:tw` matches those too) |
 | `project.is:tw` | `tw` alone |
+| `project.has:web` | a project with `web` anywhere in its name |
 | `+dev` | a tag |
 | `desc.has:gittw` | the description contains it, in any case |
 
@@ -435,6 +436,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.14.2 | group rules are read by code shared with need-priority (`tw_auto.py`), and know `project.has:text` |
 | 0.14.1 | the README says first that the whole `~/.task` syncs, and what to do with a Taskserver |
 | 0.14.0 | task data as JSON lines (`data.format=json`) merges by field, also mixed with FF4; a line with no UUID stops the merge |
 | 0.13.4 | after a pull, tw-alarms sets or cancels what changed |
@@ -459,4 +461,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.14.1
+- Version: 0.14.2
