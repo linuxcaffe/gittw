@@ -96,7 +96,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.14.3'
+__version__ = '0.15.0'
 # Task data and git's output, read whatever is in them: a byte that isn't UTF-8 is kept and written back as it was.
 # (task 2.6 and 2.7 save an emoji a hook hands over as \ud83c\udf89 as six bytes that aren't UTF-8; one stopped
 # every sync on s5, 2026-12-28.)
@@ -364,7 +364,7 @@ def _adopt_existing_repo(task_dir, remote):
 
 def _set_remote(task_dir, remote):
     if not remote:
-        print(f"\nAdd a remote when ready:  gittw remote add <url>")
+        print(f"\nAdd a remote when ready:  gittw remote add origin <url>")
         return
     r = subprocess.run(
         ['git', '-C', str(task_dir), 'remote'],
@@ -376,7 +376,28 @@ def _set_remote(task_dir, remote):
     else:
         subprocess.run(['git', '-C', str(task_dir), 'remote', 'add', 'origin', remote], check=True)
         print(f"Remote 'origin' set to {remote}")
-    print(f"To push for the first time:  gittw push --set-upstream")
+    print("Send it there:  gittw sync")
+
+
+def _need_identity(task_dir):
+    """Every commit carries a name and an email: without them init stopped halfway, and the hook's commits fail unseen."""
+    if git(['var', 'GIT_COMMITTER_IDENT'], task_dir=task_dir, capture=True, check=False).returncode:
+        print("gittw: git doesn't know who you are yet. Tell it once, then run this again:\n"
+              '  git config --global user.name "Your Name"\n'
+              '  git config --global user.email "you@example.com"', file=sys.stderr)
+        sys.exit(1)
+
+
+def _need_repo(task_dir):
+    """Say what's missing, rather than git's 'not a git repository'."""
+    if (task_dir / '.git').exists():
+        return
+    if git(['rev-parse', '--git-dir'], task_dir=task_dir, capture=True, check=False).returncode:
+        print(f"gittw: {task_dir} isn't set up for syncing yet.\n"
+              "  Your first device:  gittw init git@github.com:you/tasks.git   (an empty, private repo of yours;\n"
+              "                      without an address it only keeps history here)\n"
+              "  Another device:     tw -R gittw, \"A new station\"", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_init(args):
@@ -384,6 +405,7 @@ def cmd_init(args):
     if not task_dir.exists():
         print(f"error: {task_dir} does not exist", file=sys.stderr)
         sys.exit(1)
+    _need_identity(task_dir)
 
     # Existing repo — adopt flow
     if (task_dir / '.git').exists():
@@ -1215,12 +1237,45 @@ def _head(task_dir):
     return git(['rev-parse', '-q', '--verify', 'HEAD'], task_dir=task_dir, check=False, capture=True).stdout.strip()
 
 
+def _ensure_upstream(task_dir):
+    """The first sync after `gittw init`: nothing says yet where this branch goes. An empty origin gets it;
+    one that has this history already is followed; any other is someone's tasks, never merged by guess."""
+    q = lambda *a: git(list(a), task_dir=task_dir, check=False, capture=True)
+    branch = q('symbolic-ref', '--short', 'HEAD').stdout.strip()
+    if not branch or q('rev-parse', '--verify', '-q', '@{u}').returncode == 0:
+        return
+
+    def stop(text):
+        print(text, file=sys.stderr)
+        sys.exit(1)
+
+    if 'origin' not in q('remote').stdout.split():
+        stop("gittw: your tasks are committed, but there's nowhere to send them yet.\n"
+             "  Make an empty, private repo, then:  gittw remote add origin git@github.com:you/tasks.git")
+    r = _network_retry(lambda: q('ls-remote', '--heads', 'origin'))
+    url = q('remote', 'get-url', 'origin').stdout.strip()
+    if r.returncode:
+        stop(f"{r.stderr.strip()}\ngittw: can't reach {url}. Is the address right (git -C {task_dir} remote -v), "
+             f"and may this device use it?")
+    if r.stdout.strip():
+        q('fetch', '-q', 'origin')
+        if q('merge-base', 'HEAD', f'origin/{branch}').returncode:
+            stop(f"gittw: {url} has something in it already, so nothing was sent.\n"
+                 "  Your tasks, from another device?  Clone it here instead: tw -R gittw, \"A new station\"\n"
+                 "  Otherwise use an empty repo (no README):  gittw remote set-url origin <url>")
+        git(['branch', '-q', f'--set-upstream-to=origin/{branch}'], task_dir=task_dir, capture=True)
+        return
+    print(f"First sync: sending everything to {url}")
+    git(['push', '-q', '--set-upstream', 'origin', 'HEAD'], task_dir=task_dir)
+
+
 def cmd_pull(args):
     task_dir = get_task_dir()
     _refuse_if_rebase_stopped(task_dir)
     committed = _commit_pending(task_dir)
     if committed:
         print("Committed local changes before pull.")
+    _ensure_upstream(task_dir)
     before = _pull_rebase(task_dir, quiet=False)
     notes = settle_across_files(task_dir, before)     # now: a later sync no longer knows the ancestor
     for note in notes:
@@ -1238,6 +1293,7 @@ def cmd_push(args):
     if args.set_upstream:
         git(['push', '--set-upstream', 'origin', 'HEAD'], task_dir=task_dir)
         return
+    _ensure_upstream(task_dir)
     r = _push(task_dir, quiet=False)
     if r:
         print((r.stderr or r.stdout).strip(), file=sys.stderr)
@@ -1296,6 +1352,7 @@ def cmd_sync(args):
     alone = (task_dir / '.git' / GROUPS_DIR).is_dir() and not git(['remote'], task_dir=task_dir, capture=True).stdout.strip()
     before = _head(task_dir)
     if not alone:
+        _ensure_upstream(task_dir)
         print("Pulling...")
         before = _pull_rebase(task_dir)
 
@@ -2955,6 +3012,14 @@ def main():
     if argv[:1] == ['history']:
         argv = argv[:1] + _split_history_args(argv[1:])
     args = parser.parse_args(argv)
+    if not shutil.which('git'):
+        print("gittw: git isn't installed. Install it with your package manager (sudo apt install git; "
+              "Termux: pkg install git), then run this again.", file=sys.stderr)
+        sys.exit(1)
+    # not the group commands, which work without; nor --json, whose readers see it in the answer
+    if args.command in ('status', 'setup', 'history', 'news', 'log', 'pull', 'push', 'sync', 'undo', 'remote') \
+            and not getattr(args, 'json', False):
+        _need_repo(get_task_dir())
     sys.exit(args.func(args) or 0)
 
 

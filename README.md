@@ -265,7 +265,7 @@ too. `history`, `news`, `status`, `group check` and `unshared` all take `--json`
 ```bash
 gittw sync                          # commit, pull, push; then each group (the everyday command)
 gittw status [--fetch] [--json]     # what's uncommitted, incoming by station, when stations last synced
-gittw pull | push                   # commit, then only pull (rebase) or only push; push --set-upstream the first time
+gittw pull | push                   # commit, then only pull (rebase) or only push
 gittw undo [--to N|HASH]            # restore ~/.task to an earlier commit, as a new commit
 
 gittw claim TASK [--no-start]       # take a shared task (TASK: an ID, a UUID or its first 8 characters)
@@ -387,6 +387,7 @@ cp ~/dev/gittw/share.rc ~/.task/config/ && echo 'include ~/.task/config/share.rc
 ### A new station
 
 ```bash
+mv ~/.task ~/.task.before                          # only if there is one already (tw makes it); check it for tasks
 git clone git@github.com:you/tasks.git ~/.task    # your existing tasks and config arrive at once
 ln -s ~/.task/.taskrc ~/.taskrc                    # if you keep .taskrc in ~/.task
 echo 'gittw.device = laptop' >> ~/.task/local.rc   # and gittw.user, if you share
@@ -436,6 +437,7 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 
 | Version | |
 |---|---|
+| 0.15.0 | the first `gittw sync` after `init` sends everything itself; without git, a git name and email, or a repo, gittw says what to do |
 | 0.14.3 | text that isn't valid UTF-8 (an emoji garbled on its way through a hook) no longer stops a sync; it is kept as it is |
 | 0.14.2 | group rules are read by code shared with need-priority (`tw_auto.py`), and know `project.has:text` |
 | 0.14.1 | the README says first that the whole `~/.task` syncs, and what to do with a Taskserver |
@@ -462,4 +464,4 @@ Move the key over a secure channel (a USB stick, the local network), never throu
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.14.3
+- Version: 0.15.0
