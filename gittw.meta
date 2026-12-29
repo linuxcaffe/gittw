@@ -2,7 +2,7 @@
 # Syncs your whole ~/.task (tasks, config, hooks, scripts, themes) between stations through git, merging tasks by UUID and field
 
 name=gittw
-version=0.15.0
+version=0.15.1
 type=hook
 description=Syncs your whole ~/.task (tasks, config, hooks, scripts, themes) between stations through git, merging tasks by UUID and field
 repo=https://github.com/linuxcaffe/gittw

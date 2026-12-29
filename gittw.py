@@ -96,7 +96,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.15.0'
+__version__ = '0.15.1'
 # Task data and git's output, read whatever is in them: a byte that isn't UTF-8 is kept and written back as it was.
 # (task 2.6 and 2.7 save an emoji a hook hands over as \ud83c\udf89 as six bytes that aren't UTF-8; one stopped
 # every sync on s5, 2026-12-28.)
