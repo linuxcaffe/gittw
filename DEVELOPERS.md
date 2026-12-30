@@ -4,7 +4,7 @@ How gittw works inside, and what you need to change it, package it or write a cl
 [README.md](https://github.com/linuxcaffe/gittw#readme).
 
 **Contents:** [The files](#the-files) · [How it works](#how-it-works) · [Groups](#groups-in-detail) ·
-[Settings in full](#settings-in-full) · [Installing by hand](#installing-by-hand) ·
+[Archives](#archives) · [Settings in full](#settings-in-full) · [Installing by hand](#installing-by-hand) ·
 [Credentials](#credentials-git-crypt) · [Clients](#clients) · [Tests](#tests) · [Releasing](#releasing) ·
 [Changes](#changes)
 
@@ -163,6 +163,30 @@ future `scheduled` isn't listed). It changes nothing.
 No hook runs on tasks that arrive from a group. A station can be in groups without a repo of its own anywhere else: `gittw
 init`, then `join`.
 
+## Archives
+
+`gittw archive` writes `tw-archives/tasks/DATE_TIME_STATION/` on a drive:
+
+| | |
+|---|---|
+| `task.bundle` | `git bundle` of `~/.task`, all branches and tags; unpacked once as a check before it's copied |
+| `task.gitconfig` | its remotes and upstreams, without passwords or tokens in `https://` addresses |
+| `station.tar` | what git ignores of `local.rc` and `config/*.rc` |
+| `taskrc` | `~/.taskrc`, when it isn't a link into `~/.task` |
+| `tasks.json` | `task export` |
+| `with.tsv`, `NAME.*` | what `gittw.archive_with` names: a bundle and `NAME.uncommitted.tar` for a git repository, `NAME.tar` for anything else |
+| `archive.txt`, `state` | what `restore.sh` checks against; a fingerprint, to skip an archive when nothing changed |
+| `RESTORE.md`, `restore.sh`, `SHA256SUMS` | `restore.sh` is `RESTORE_SH` in `gittw.py` |
+
+- Only plain files with plain names: most keys are FAT, which has no links, permissions or colons. Links and modes are
+  inside the bundles and tars.
+- It's written as `partial_…`, read back, then renamed; older ones are removed only after that, and only this station's.
+- An uncommitted change is committed first, as a sync does.
+- What `.gitignore` keeps out (other than the settings above) isn't in it, and git-crypt's files are in it encrypted,
+  without the key.
+- `--encrypt` (a passphrase) and `--encrypt-to KEY` (a gpg key, asks nothing) put it all in one `archive.tar.gpg`, beside
+  `RESTORE.md`.
+
 ## Settings in full
 
 In `~/.task/config/gittw.rc`, shared by all your stations; the same key in `~/.task/local.rc` (this station
@@ -176,6 +200,7 @@ only) wins:
 | `gittw.gc_at_sync` | `yes` | `no`: sync doesn't run Taskwarrior's gc after pulling |
 | `gittw.clock_check` | `yes` | `no`: sync doesn't compare this station's clock with the git host's |
 | `group.NAME.auto` | (none) | the rule that puts new tasks in group NAME |
+| `gittw.archive_with` | (none) | git repositories, files and folders `gittw archive` takes along, separated by commas |
 
 `config/share.rc` defines the `group`, `user` and `state` attributes and the reports above; it's included through
 `apps.rc` (tw 2.29.0). The hook reads `gittw.rc` directly (calling `task` from a hook would be slow); each commit costs
@@ -252,6 +277,7 @@ row below, then `make-awesome.py --push "message"` (awesome-taskwarrior) from th
 
 | Version | |
 |---|---|
+| 0.16.0 | `gittw archive`: everything on a USB key, with a script that puts it back |
 | 0.15.1 | the README is for people who use gittw; this file has the rest |
 | 0.15.0 | the first `gittw sync` after `init` sends everything itself; without git, a git name and email, or a repo, gittw says what to do |
 | 0.14.3 | text that isn't valid UTF-8 (an emoji garbled on its way through a hook) no longer stops a sync; it is kept as it is |

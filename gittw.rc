@@ -27,3 +27,7 @@ gittw.clock_check = yes
 # and +private keeps a task out. Only when a task is added, never when it's modified: `gittw unshared`
 # lists the others. A rule in ~/.task/local.rc replaces this one for the same group.
 # group.dev.auto = project:tw, project:nb, +dev
+
+# What else `gittw archive` takes along: git repositories (whole, with their history) and other files or
+# folders, separated by commas. In ~/.task/local.rc for one station only.
+# gittw.archive_with = ~/.nb/tasknotes

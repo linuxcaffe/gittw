@@ -31,6 +31,7 @@ from collections import Counter
 from pathlib import Path
 import calendar
 import functools
+import hashlib
 import json
 import re
 import time
@@ -40,6 +41,8 @@ import shutil
 import socket
 import subprocess
 import argparse
+import tarfile
+import tempfile
 from datetime import datetime, timedelta, timezone
 
 # Debug configuration (default 0, triggered by tw --debug=2)
@@ -96,7 +99,7 @@ else:
 # Original Code
 # ============================================================================
 
-__version__ = '0.15.1'
+__version__ = '0.16.0'
 # Task data and git's output, read whatever is in them: a byte that isn't UTF-8 is kept and written back as it was.
 # (task 2.6 and 2.7 save an emoji a hook hands over as \ud83c\udf89 as six bytes that aren't UTF-8; one stopped
 # every sync on s5, 2026-12-28.)
@@ -2887,6 +2890,429 @@ def cmd_remote(args):
         git(['remote', '-v'], task_dir=task_dir)
 
 
+# ── archives: everything on a USB key ─────────────────────────────────────────
+
+ARCHIVES_DIR = 'tw-archives'        # a drive with this folder is one to archive to
+ARCHIVE_NAME = re.compile(r'(\d{4}-\d\d-\d\d)_(\d{6})_(.+)')
+KEEP_DAYS, KEEP_WEEKS = 7, 4
+# What a restored clone gets back of .git/config. The merge drivers name this machine's paths: gittw setup writes those
+ARCHIVE_CONFIG = r'^(remote\..*\.(url|pushurl|fetch)|remote\.pushdefault|branch\..*\.(remote|merge|rebase))$'
+
+RESTORE_SH = r'''#!/usr/bin/env bash
+# Puts this archive back on a machine without a ~/.task. Needs git and tar; no network.
+#   bash restore.sh
+# Changes nothing when ~/.task or ~/.taskrc is already there. Written by gittw archive.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+HERE=$PWD
+TASK="${TW_TASK_DIR:-$HOME/.task}"
+fail() { printf 'restore: %s\n' "$*" >&2; exit 1; }
+
+for c in git tar; do command -v "$c" >/dev/null || fail "$c isn't installed"; done
+if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+"${sum[@]}" -c SHA256SUMS >/dev/null || fail "this archive is damaged (see above); use another one"
+if [ -e "$TASK" ] || [ -L "$TASK" ]; then fail "$TASK is already there: nothing changed. RESTORE.md says how to bring this archive into it"; fi
+if [ -e "$HOME/.taskrc" ] || [ -L "$HOME/.taskrc" ]; then fail "$HOME/.taskrc is already there: nothing changed. Move it away first"; fi
+
+# clone NAME BRANCH FOLDER: the repository in NAME.bundle, with its branches and remotes, in FOLDER
+clone() {
+    local key value
+    git init -q "$3"
+    git -C "$3" fetch -q --update-head-ok "$HERE/$1.bundle" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+    git -C "$3" symbolic-ref HEAD "refs/heads/$2"
+    git -C "$3" reset -q --hard
+    while IFS= read -r -d '' key; do
+        value=${key#*$'\n'}; key=${key%%$'\n'*}
+        git -C "$3" config --add "$key" "$value"
+    done < <(git config -f "$HERE/$1.gitconfig" --list -z)
+    if [ -f "$HERE/$1.uncommitted.tar" ]; then tar -xf "$HERE/$1.uncommitted.tar" -C "$3"; fi
+}
+
+get() { sed -n "s/^$1=//p" archive.txt; }
+
+mkdir -p "$(dirname "$TASK")"
+WORK=$(mktemp -d "$(dirname "$TASK")/.task-restore.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+clone task "$(get branch)" "$WORK/task"
+tar -xf station.tar -C "$WORK/task"
+want=$(get tasks)
+have=$(cat "$WORK/task/pending.data" "$WORK/task/completed.data" 2>/dev/null | grep -c . || true)
+[ "$have" = "$want" ] || fail "expected $want tasks and found $have: nothing changed"
+mv "$WORK/task" "$TASK"
+echo "  ok    $TASK: $have tasks, with their history"
+
+if [ -f taskrc ]; then cp taskrc "$HOME/.taskrc"; echo "  ok    ~/.taskrc"
+elif [ -f "$TASK/.taskrc" ]; then ln -s "$TASK/.taskrc" "$HOME/.taskrc"; echo "  ok    ~/.taskrc, linked to $TASK/.taskrc"
+fi
+
+if [ -f with.tsv ]; then
+    while IFS=$'\t' read -r name kind branch path; do
+        to=${path/#\~/$HOME}
+        if [ -e "$to" ] || [ -L "$to" ]; then echo "  skip  $to is already there"; continue; fi
+        mkdir -p "$(dirname "$to")"
+        if [ "$kind" = repo ]; then clone "$name" "$branch" "$to"
+        else tar -xf "$name.tar" -C "$(dirname "$to")"; fi
+        echo "  ok    $to"
+    done < with.tsv
+fi
+
+if [ -f "$TASK/scripts/gittw" ] && command -v python3 >/dev/null; then
+    TW_TASK_DIR="$TASK" python3 "$TASK/scripts/gittw" setup >/dev/null && echo "  ok    gittw set up"
+fi
+
+find "$TASK" -path "$TASK/.git" -prune -o -type l ! -exec test -e {} \; -print | while IFS= read -r l; do
+    echo "  note  $l points to $(readlink "$l"), which isn't on this machine"
+done
+command -v task >/dev/null || echo "  note  Taskwarrior isn't installed yet"
+[ -d "$TASK/scripts" ] && case ":$PATH:" in *":$TASK/scripts:"*) ;; *) echo "  note  put $TASK/scripts on your PATH" ;; esac
+echo "Done. Nothing was sent anywhere; RESTORE.md says what's next."
+'''
+
+RESTORE_MD = '''\
+# {station}, {when}
+
+{tasks} tasks, their history, and the settings, hooks and scripts in ~/.task. Made by gittw {version}.
+**This is private:** {private}
+
+## On a machine without ~/.task
+{unlock}
+    bash restore.sh
+
+It needs git and tar, and no network. It changes nothing if ~/.task or ~/.taskrc is already there. Then:
+
+- Install Taskwarrior 2.6 or later 2.x (not 3.x), Python 3, and what your hooks use.
+- If the old machine is still in use, give this one its own name: `gittw.device` in ~/.task/local.rc.
+- `gittw sync` when you want to catch up with your repository. Until then nothing is sent.
+{extra}
+## On a machine that has ~/.task
+
+This brings in what it doesn't have yet, merged task by task, after `gittw setup`:
+
+    git -C ~/.task pull --no-rebase FOLDER/task.bundle {branch}
+
+## What's here
+
+- `task.bundle`: the git repository of ~/.task. `git clone task.bundle` works too.
+- `tasks.json`: every task as plain JSON (`task export`), for `task import` or any other program{json_note}.
+- `station.tar`: this station's own settings, which gittw doesn't sync: {station_files}.
+{with_list}
+Not here: `undo.data`, logs, and programs installed outside ~/.task.
+'''
+
+
+class ArchiveError(Exception):
+    pass
+
+
+def _tilde(path):
+    path, home = str(path), str(Path.home())
+    return '~' + path[len(home):] if path == home or path.startswith(home + '/') else path
+
+
+def _plain_name(text):
+    """text as part of a file name on any drive (FAT has no colons, among others)."""
+    return re.sub(r'[^A-Za-z0-9._-]+', '-', text).strip('.-') or 'unnamed'
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _drives():
+    """The folders where drives are mounted."""
+    me = Path.home().name
+    for top in (Path('/media') / me, Path('/run/media') / me, Path('/media'), Path('/mnt')):
+        try:
+            yield from (p for p in sorted(top.iterdir()) if p.is_dir())
+        except OSError:
+            pass
+
+
+def archive_places(where):
+    """The tw-archives folders to write to: in the folder given, or on each mounted drive that has one."""
+    if where:
+        where = Path(where).expanduser().resolve()
+        if not where.is_dir():
+            raise ArchiveError(f"there's no folder {where}. Is the drive mounted?")
+        r = subprocess.run(['git', '-C', str(where), 'rev-parse', '--show-toplevel'], capture_output=True, **TEXT)
+        if r.returncode == 0:
+            raise ArchiveError(f"{where} is in the git repository {r.stdout.strip()}: your tasks could be pushed "
+                               f"with it. Choose a folder outside it")
+        return [where if where.name == ARCHIVES_DIR else where / ARCHIVES_DIR]
+    places = []
+    for drive in _drives():
+        try:
+            if (drive / ARCHIVES_DIR).is_dir():
+                places.append(drive / ARCHIVES_DIR)
+        except OSError:
+            pass
+    if not places:
+        raise ArchiveError(f"no drive with a {ARCHIVES_DIR} folder is mounted. The first time, say where: "
+                           f"gittw archive /media/you/KEY")
+    return places
+
+
+def _bundle(repo, name, out):
+    """Write name.bundle (all branches and tags) and name.gitconfig (its remotes) for repo in out, and prove the
+    bundle whole by unpacking it. Returns the branch it's on."""
+    q = lambda *a: subprocess.run(['git', '-C', str(repo), *a], capture_output=True, **TEXT)
+    branch = q('symbolic-ref', '-q', '--short', 'HEAD').stdout.strip()
+    if not branch or q('rev-parse', '-q', '--verify', 'HEAD').returncode:
+        raise ArchiveError(f"{repo} isn't on a branch with commits; check one out first")
+    if q('rev-parse', '--is-shallow-repository').stdout.strip() == 'true':
+        raise ArchiveError(f"{repo} has only part of its history; run git -C {repo} fetch --unshallow first")
+    bundle = out / f'{name}.bundle'
+    r = q('bundle', 'create', str(bundle), 'HEAD', '--branches', '--tags')
+    if r.returncode:
+        raise ArchiveError(f"git bundle failed in {repo}: {r.stderr.strip()}")
+    with tempfile.TemporaryDirectory(prefix='gittw-check-') as tmp:
+        r = subprocess.run(['git', 'clone', '-q', '--bare', str(bundle), f'{tmp}/x'], capture_output=True, **TEXT)
+        if r.returncode:
+            raise ArchiveError(f"the bundle of {repo} can't be read back: {r.stderr.strip()}")
+    config = out / f'{name}.gitconfig'
+    config.touch()
+    for entry in q('config', '--local', '-z', '--get-regexp', ARCHIVE_CONFIG).stdout.split('\0'):
+        key, sep, value = entry.partition('\n')
+        if sep:                                        # a password or token in an address stays here
+            value = re.sub(r'^(https?://)[^/@]*@', r'\1', value)
+            subprocess.run(['git', 'config', '-f', str(config), '--add', key, value], check=True)
+    return branch
+
+
+def _tar(path, base, names):
+    with tarfile.open(path, 'w') as tar:
+        for name in names:
+            tar.add(base / name, arcname=name)
+
+
+def _station_files(task_dir):
+    """This station's own settings: what .gitignore keeps out of git, of local.rc and config/*.rc."""
+    r = git(['ls-files', '-z', '-o', '-i', '--exclude-standard', '--', 'local.rc', 'config'], task_dir=task_dir, capture=True)
+    return sorted(f for f in r.stdout.split('\0') if f == 'local.rc' or re.fullmatch(r'config/[^/]+\.rc', f))
+
+
+def _archive_with(task_dir, out):
+    """What gittw.archive_with names, in out: (name, kind, branch, path) for each, and what was missing."""
+    rows, notes, names = [], [], {'task', 'station'}
+    for word in setting('archive_with', '', task_dir).split(','):
+        if not word.strip():
+            continue
+        path = Path(word.strip()).expanduser()
+        if not path.exists():
+            notes.append(f"{word.strip()} (gittw.archive_with) isn't on this station: left out")
+            continue
+        path = path.resolve()
+        name = base = _plain_name(path.name)
+        n = 1
+        while name in names:
+            n += 1
+            name = f'{base}-{n}'
+        names.add(name)
+        if (path / '.git').exists():
+            branch = _bundle(path, name, out)
+            r = subprocess.run(['git', '-C', str(path), 'ls-files', '-z', '-m', '-o', '--exclude-standard'],
+                               capture_output=True, **TEXT)
+            changed = sorted({f for f in r.stdout.split('\0') if f and os.path.lexists(path / f)})
+            if changed:
+                _tar(out / f'{name}.uncommitted.tar', path, changed)
+            rows.append((name, 'repo', branch, _tilde(path)))
+        else:
+            _tar(out / f'{name}.tar', path.parent, [path.name])
+            rows.append((name, 'files', '-', _tilde(path)))
+    return rows, notes
+
+
+def _make_archive(task_dir, out, lock):
+    """Everything that goes in one archive, in the empty folder out. Returns how many tasks, and notes for the user."""
+    name = station(task_dir)
+    branch = _bundle(task_dir, 'task', out)
+    data = ''.join(git(['show', f'{branch}:{f}'], task_dir=task_dir, check=False, capture=True).stdout for f in DATA_FILES)
+    count = sum(1 for line in data.split('\n') if line.strip())
+    notes = []
+
+    r = _task_read(task_dir, 'export', 'rc.json.array=on', 'rc.recurrence=off') if shutil.which('task') else None
+    try:
+        exported = len(json.loads(r.stdout)) if r and r.returncode == 0 else None
+    except ValueError:
+        exported = None
+    if exported is None:
+        notes.append("task export didn't work here, so there's no tasks.json; the tasks are in task.bundle")
+    else:
+        (out / 'tasks.json').write_text(r.stdout, **BYTES)
+
+    files = _station_files(task_dir)
+    _tar(out / 'station.tar', task_dir, files)
+    taskrc = Path.home() / '.taskrc'
+    if taskrc.is_file() and taskrc.resolve() != (task_dir / '.taskrc').resolve():
+        shutil.copyfile(taskrc, out / 'taskrc')
+    rows, missing = _archive_with(task_dir, out)
+    notes += missing
+    if rows:
+        (out / 'with.tsv').write_text(''.join('\t'.join(row) + '\n' for row in rows))
+
+    attrs = task_dir / '.gitattributes'
+    extra = ''
+    if attrs.exists() and 'filter=git-crypt' in attrs.read_text(**BYTES):
+        extra += ("- Files that git-crypt encrypts (credentials) are still encrypted here, and the key isn't included:\n"
+                  "  `cd ~/.task && git-crypt unlock YOUR.key`. Without the key, make new credentials.\n")
+    groups = joined_groups(task_dir)
+    if groups:
+        extra += (f"- Groups you were in: {', '.join(groups)}. Their tasks are here; to sync them again, "
+                  f"`gittw group join NAME ADDRESS`.\n")
+    kinds = {'repo': 'a git repository, with uncommitted changes', 'files': 'files'}
+    (out / 'archive.txt').write_text(f'branch={branch}\ntasks={count}\n')
+    (out / 'restore.sh').write_text(RESTORE_SH)
+    md = RESTORE_MD.format(
+        station=name, when=datetime.now().strftime('%Y-%m-%d %H:%M'), tasks=count, version=__version__, branch=branch,
+        private='all your tasks are in it' + (', encrypted.' if lock else ', readable by anyone who has it.'),
+        unlock='\n    gpg -d archive.tar.gpg | tar -x -C AN-EMPTY-FOLDER     (then go to that folder)\n' if lock else '',
+        extra=extra, json_note='' if exported is not None else ' (missing: task export failed)',
+        station_files=', '.join(files) or 'none',
+        with_list=''.join(f'- `{n}.*`: {p}, {kinds[k]}.\n' for n, k, _, p in rows))
+    (out / 'RESTORE.md').write_text(md)
+    (out / 'SHA256SUMS').write_text(''.join(f'{_sha256(p)}  {p.name}\n' for p in sorted(out.iterdir())))
+    if lock:
+        inside = sorted(p.name for p in out.iterdir())
+        cmd = ['gpg', '--yes', '-o', str(out / 'archive.tar.gpg')]
+        cmd += ['--encrypt', '-r', lock[0]] if lock[0] else ['--symmetric']
+        plain = out / 'archive.tar'
+        _tar(plain, out, inside)
+        if subprocess.run(cmd + [str(plain)]).returncode:
+            raise ArchiveError("gpg couldn't encrypt it; nothing was written")
+        for f in inside + ['archive.tar']:
+            if f != 'RESTORE.md':
+                (out / f).unlink()
+    return count, notes
+
+
+def _state_of(task_dir, lock):
+    """A fingerprint of what an archive made now would hold, to see that nothing has changed since the last."""
+    h = hashlib.sha256(repr((__version__, lock)).encode())
+    def repo(path):
+        for args in (['symbolic-ref', '-q', 'HEAD'], ['for-each-ref', 'refs/heads', 'refs/tags'],
+                     ['config', '--local', '--get-regexp', ARCHIVE_CONFIG]):
+            h.update(subprocess.run(['git', '-C', str(path), *args], capture_output=True).stdout)
+    def file(path):
+        h.update(str(path).encode(**BYTES))
+        if path.is_file():
+            h.update(_sha256(path).encode())
+    repo(task_dir)
+    for f in _station_files(task_dir):
+        file(task_dir / f)
+    file(Path.home() / '.taskrc')
+    for word in filter(None, (w.strip() for w in setting('archive_with', '', task_dir).split(','))):
+        path = Path(word).expanduser()
+        if (path / '.git').exists():
+            repo(path)
+            r = subprocess.run(['git', '-C', str(path), 'ls-files', '-z', '-m', '-o', '--exclude-standard'],
+                               capture_output=True, **TEXT)
+            for f in sorted(set(r.stdout.split('\0')) - {''}):
+                file(path / f)
+        else:
+            for f in sorted(path.rglob('*')) if path.is_dir() else [path]:
+                file(f)
+    return h.hexdigest()
+
+
+def _copy_to_drive(src, dst):
+    """Copy a file and make sure it's on the drive, not only on its way there."""
+    want = _sha256(src)
+    with open(src, 'rb') as a, open(dst, 'wb') as b:
+        shutil.copyfileobj(a, b, 1 << 20)
+        b.flush()
+        os.fsync(b.fileno())
+        if hasattr(os, 'posix_fadvise'):               # read it back from the drive, not from memory
+            os.posix_fadvise(b.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    if _sha256(dst) != want:
+        raise ArchiveError(f"{dst} doesn't read back as it was written. Is the drive failing?")
+
+
+def _archives(folder, name):
+    """This station's archives in folder, oldest first."""
+    found = []
+    for p in folder.iterdir() if folder.is_dir() else ():
+        m = ARCHIVE_NAME.fullmatch(p.name)
+        if m and m[3] == name and (p / 'RESTORE.md').is_file():
+            found.append(p)
+    return sorted(found)
+
+
+def archives_to_drop(names, days=KEEP_DAYS, weeks=KEEP_WEEKS):
+    """Of archive names, oldest first, those no longer needed: all but the last of each of the latest `days` days
+    that have one, and of each of the latest `weeks` weeks."""
+    by_day, by_week = {}, {}
+    for n in names:                                    # a later one replaces an earlier one of the same day
+        day = datetime.strptime(n[:10], '%Y-%m-%d')
+        by_day[day], by_week[tuple(day.isocalendar())[:2]] = n, n
+    keep = {by_day[d] for d in sorted(by_day)[-days:]} | {by_week[w] for w in sorted(by_week)[-weeks:]}
+    return [n for n in names if n not in keep]
+
+
+def cmd_archive(args):
+    """Everything in ~/.task, with its history, as one folder on a USB key, with a script that puts it back."""
+    task_dir = get_task_dir()
+    _refuse_if_rebase_stopped(task_dir)
+    lock = (args.encrypt_to or '',) if args.encrypt or args.encrypt_to else None
+    try:
+        if lock and not shutil.which('gpg'):
+            raise ArchiveError("encrypting needs gpg, which isn't installed")
+        places = archive_places(args.folder)
+        _commit_pending(task_dir)
+        name, state = _plain_name(station(task_dir)), _state_of(task_dir, lock)
+        todo = []
+        for place in places:
+            folder = place / 'tasks'
+            last = _archives(folder, name)[-1:]
+            if last and not args.force and (last[0] / 'state').is_file() and (last[0] / 'state').read_text().strip() == state:
+                print(f"Nothing has changed since {last[0]}")
+            else:
+                todo.append(folder)
+        if not todo:
+            return 0
+        with tempfile.TemporaryDirectory(prefix='gittw-archive-') as tmp:
+            out = Path(tmp)
+            count, notes = _make_archive(task_dir, out, lock)
+            (out / 'state').write_text(state + '\n')
+            size = sum(p.stat().st_size for p in out.iterdir())
+            for folder in todo:
+                folder.mkdir(parents=True, exist_ok=True)
+                for old in folder.glob(f'partial_*_{name}'):       # the drive was pulled out during that one
+                    shutil.rmtree(old)
+                if shutil.disk_usage(folder).free < size + (1 << 20):
+                    raise ArchiveError(f"{folder} has no room for it: it needs {size / 1e6:.0f} MB")
+                while True:                                        # one a second: the time is its name
+                    stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S')
+                    partial, final = folder / f'partial_{stamp}_{name}', folder / f'{stamp}_{name}'
+                    if not final.exists():
+                        break
+                    time.sleep(0.2)
+                partial.mkdir(mode=0o700)
+                try:
+                    for p in sorted(out.iterdir()):
+                        _copy_to_drive(p, partial / p.name)
+                    partial.rename(final)
+                except BaseException:
+                    shutil.rmtree(partial, ignore_errors=True)
+                    raise
+                os.sync()
+                dropped = archives_to_drop([p.name for p in _archives(folder, name)])
+                for old in dropped:
+                    shutil.rmtree(folder / old)
+                print(f"Archived {count} tasks and their history ({size / 1e6:.0f} MB): {final}"
+                      + (f"\nRemoved {len(dropped)} older one{'s' if len(dropped) != 1 else ''}" if dropped else ''))
+        for note in notes:
+            print(f"  note: {note}")
+        return 0
+    except (ArchiveError, OSError) as e:
+        print(f"gittw: {e}", file=sys.stderr)
+        return 1
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog='gittw',
@@ -2958,6 +3384,18 @@ def main():
                         help='Commits to show in interactive list (default: 10)')
     p_undo.set_defaults(func=cmd_undo)
 
+    p_arch = sub.add_parser('archive', help='Everything in ~/.task, with its history, on a USB key',
+                            description='Writes a dated folder with your tasks, their history, settings, hooks and '
+                            'scripts, and a script that puts it all back without a network. Keeps the last of each of '
+                            f'{KEEP_DAYS} days and {KEEP_WEEKS} weeks; does nothing when nothing changed.')
+    p_arch.add_argument('folder', nargs='?', metavar='FOLDER',
+                        help=f'where, e.g. /media/you/KEY (default: each mounted drive with a {ARCHIVES_DIR} folder; '
+                        'this makes one)')
+    p_arch.add_argument('--encrypt', action='store_true', help='with a passphrase, using gpg')
+    p_arch.add_argument('--encrypt-to', metavar='KEY', help="for a gpg key of yours; doesn't ask for anything")
+    p_arch.add_argument('--force', action='store_true', help='also when nothing has changed since the last one')
+    p_arch.set_defaults(func=cmd_archive)
+
     p_uns = sub.add_parser('unshared', help='Open tasks a group.<name>.auto rule matches and no group has')
     p_uns.add_argument('--json', action='store_true', help='as JSON (for clients such as tw-web)')
     p_uns.set_defaults(func=cmd_unshared)
@@ -3017,7 +3455,8 @@ def main():
               "Termux: pkg install git), then run this again.", file=sys.stderr)
         sys.exit(1)
     # not the group commands, which work without; nor --json, whose readers see it in the answer
-    if args.command in ('status', 'setup', 'history', 'news', 'log', 'pull', 'push', 'sync', 'undo', 'remote') \
+    if args.command in ('status', 'setup', 'history', 'news', 'log', 'pull', 'push', 'sync', 'undo', 'remote',
+                        'archive') \
             and not getattr(args, 'json', False):
         _need_repo(get_task_dir())
     sys.exit(args.func(args) or 0)

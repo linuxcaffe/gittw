@@ -141,6 +141,20 @@ It only ever looks at new tasks, so changing a task never shares it by surprise.
   tasks too.
 - `gittw group check` finds shared tasks that got stuck, and `gittw group leave dev` stops syncing a group here.
 
+## Keep a copy on a USB key
+
+```bash
+gittw archive /media/you/KEY    # the first time, say where
+gittw archive                   # after that: every mounted drive that has a tw-archives folder
+```
+
+Each archive is a dated folder with everything needed to start over on a bare machine, without a network: your tasks and
+their whole history, settings, hooks and scripts, and the tasks once more as plain JSON. On the new machine, `bash
+restore.sh` in that folder puts it all back. It never touches a `~/.task` that's already there.
+
+It keeps the last archive of each of 7 days and 4 weeks, and makes none when nothing has changed. **Anyone who finds the
+key can read your tasks**; `--encrypt` asks for a passphrase. Taskwarrior itself isn't in it.
+
 ## See what happened
 
 ```
@@ -181,6 +195,8 @@ gittw history [TASK | FILTER]   # what changed, when, and who did it
 gittw news                      # what others changed since you last looked
 gittw log                       # the latest commits
 
+gittw archive [FOLDER]          # everything on a USB key, with a script that puts it back
+
 gittw init [REPOSITORY]         # set up syncing
 gittw remote show               # which repository; also: add, set-url
 ```
@@ -197,6 +213,7 @@ In `~/.task/config/gittw.rc` for all your stations, or in `~/.task/local.rc` for
 | `gittw.user` | (none) | your name, for groups and history (in `local.rc`, on each of your stations) |
 | `gittw.autocommit` | `yes` | `no`: changes are saved in git only when you sync |
 | `group.NAME.auto` | (none) | which new tasks go in group NAME |
+| `gittw.archive_with` | (none) | other folders for `gittw archive`, such as your notes |
 
 [Two more](https://github.com/linuxcaffe/gittw/blob/main/DEVELOPERS.md#settings-in-full) you'll rarely need.
 
@@ -219,4 +236,4 @@ In `~/.task/config/gittw.rc` for all your stations, or in `~/.task/local.rc` for
 - License: MIT
 - Requires: Git, Python 3.10+, Taskwarrior 2.6
 - Runs on: Linux, Android (Termux)
-- Version: 0.15.1
+- Version: 0.16.0
