@@ -19,7 +19,7 @@ def a(tmp_path):
     s.task('add', 'done already')
     s.task('done', '2')
     (s.path / 'config').mkdir()
-    (s.path / '.gitignore').write_text('local.rc\nundo.data\nconfig/geo.rc\nconfig/api.creds\nlogs/\n')
+    (s.path / '.gitignore').write_text('local.rc\nundo.data\nbacklog.data\nconfig/geo.rc\nconfig/api.creds\nlogs/\n')
     (s.path / 'config' / 'geo.rc').write_text('geo.home=here\n')
     (s.path / 'config' / 'api.creds').write_text('hunter2\n')
     (s.path / '.taskrc').write_text('verbose=nothing\n')

@@ -427,8 +427,9 @@ exec {real} "$@"
         monkeypatch.setenv(k, v)
     monkeypatch.setenv('PATH', f"{bindir}:{b.env['PATH']}")
     head, new = (b.git('rev-parse', r).strip() for r in ('HEAD', '@{u}'))
+    monkeypatch.setattr(gittw, '_task_running', lambda: False)       # another test's task, when they run in parallel
     r = gittw._swap_in(b.path, head, new)
-    assert (tmp_path / 'between').exists()
+    assert (tmp_path / 'between').exists(), r.stderr
     assert 'zz.txt' not in b.git('log', '--format=', '--name-only', f'{new}..HEAD')
     assert r.returncode == 0 and b.git('rev-parse', 'HEAD').strip() == new
     assert b.git('status', '--porcelain').split() == ['??', 'hook.txt'], 'the edit waits for the next commit'
